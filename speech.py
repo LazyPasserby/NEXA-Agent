@@ -26,6 +26,73 @@ from personas import DEFAULT_PERSONA, PERSONA_ORDER, label as persona_label, nor
 
 log = logging.getLogger("kurisu.speech")
 
+
+def tighten_pauses(samples: np.ndarray, sample_rate: int, *, max_pause_ms: int = 240,
+                   lead_ms: int = 90, tail_ms: int = 180, threshold: float = 0.03) -> np.ndarray:
+    """Shorten long silent gaps in mono PCM without changing any voiced frames.
+
+    Edge TTS inserts roughly 0.5-0.8 s of silence after commas and full stops.
+    That is why a reply can feel slow even when its speaking rate is normal.
+    We look at 10 ms RMS frames, leave short gaps inside words untouched, and
+    cap every long silent run at max_pause_ms. Head and tail silence are
+    capped too, so playback returns to listening sooner.
+    """
+    x = np.asarray(samples)
+    if x.ndim > 1:
+        x = x.mean(axis=1)
+    if x.size == 0 or sample_rate <= 0:
+        return x
+    frame = max(1, int(round(sample_rate * 0.01)))
+    n_frames = x.size // frame
+    if n_frames < 4:
+        return x
+    frames = x[: n_frames * frame].reshape(n_frames, frame).astype(np.float64)
+    rms = np.sqrt(np.mean(frames * frames, axis=1) + 1e-18)
+    peak = float(rms.max())
+    if not np.isfinite(peak) or peak < 1e-6:
+        return x
+    voiced = rms >= peak * max(0.0, float(threshold))
+    voiced_idx = np.flatnonzero(voiced)
+    if voiced_idx.size == 0:
+        return x
+    first, last = int(voiced_idx[0]), int(voiced_idx[-1])
+
+    max_frames = max(0, int(round(max_pause_ms / 10.0)))
+    lead_frames = max(0, int(round(lead_ms / 10.0)))
+    tail_frames = max(0, int(round(tail_ms / 10.0)))
+    start_frame = max(0, first - lead_frames)
+    end_frame = min(n_frames, last + 1 + tail_frames)
+    end_sample = x.size if end_frame >= n_frames else end_frame * frame
+
+    cuts: list[tuple[int, int]] = []
+    i = first
+    while i <= last:
+        if voiced[i]:
+            i += 1
+            continue
+        a = i
+        while i <= last and not voiced[i]:
+            i += 1
+        b = i
+        if b - a > max_frames:
+            # Keep half the pause before and half after the removed middle.
+            head = max_frames // 2
+            tail = max_frames - head
+            cuts.append(((a + head) * frame, (b - tail) * frame))
+
+    pieces = []
+    cursor = start_frame * frame
+    for cut_start, cut_end in cuts:
+        if cut_start > cursor:
+            pieces.append(x[cursor:cut_start])
+        cursor = cut_end
+    if end_sample > cursor:
+        pieces.append(x[cursor:end_sample])
+    if not pieces:
+        return x
+    out = np.concatenate(pieces)
+    return out if out.size else x
+
 VOICE_LABELS = {
     "miku": "初音未来",
     "luotianyi": "洛天依",
@@ -339,6 +406,29 @@ class Speaker:
         self.last_engine: str | None = None
         self.last_error: str | None = None
 
+        # Delivery pacing: keep the voice's rhythm but shorten long TTS silences.
+        # Every value is optional; configs without a pacing block get these defaults.
+        pcfg = tcfg.get("pacing") if isinstance(tcfg.get("pacing"), dict) else {}
+
+        def _pacing_int(key: str, default: int) -> int:
+            try:
+                value = int(pcfg.get(key, default))
+            except (TypeError, ValueError):
+                value = default
+            return max(0, min(2000, value))
+
+        try:
+            pause_threshold = float(pcfg.get("threshold", 0.03))
+        except (TypeError, ValueError):
+            pause_threshold = 0.03
+        self.pacing = {
+            "enabled": bool(pcfg.get("enabled", True)),
+            "max_pause_ms": _pacing_int("max_pause_ms", 240),
+            "lead_ms": _pacing_int("lead_ms", 90),
+            "tail_ms": _pacing_int("tail_ms", 180),
+            "threshold": max(0.001, min(0.5, pause_threshold)),
+        }
+
         # ---- voice configurations -------------------------------------------------
         tts = cfg.setdefault("tts", {})
         # RVC voices. Any legacy kurisu_sovits entry is ignored; Maohe is configured below.
@@ -484,6 +574,51 @@ class Speaker:
             log.info("Voice switched to %s (%s)", persona_label(persona), persona)
             return True, persona_label(persona)
 
+    def _apply_pacing(self, wav_path: Path) -> bool:
+        """Rewrite a 16-bit wav in place with shortened long pauses.
+
+        Never raises: if an unusual audio file cannot be processed, the original
+        audio is kept so the reply is still spoken.
+        """
+        if not self.pacing["enabled"]:
+            return False
+        tmp = wav_path.with_name(wav_path.stem + ".pace.tmp.wav")
+        try:
+            with wave.open(str(wav_path), "rb") as wf:
+                channels = wf.getnchannels()
+                width = wf.getsampwidth()
+                sr = wf.getframerate()
+                raw = wf.readframes(wf.getnframes())
+            if width != 2 or sr <= 0 or not raw:
+                return False
+            data = np.frombuffer(raw, dtype="<i2").astype(np.float32) / 32768.0
+            if channels > 1:
+                data = data.reshape(-1, channels).mean(axis=1)
+            paced = tighten_pauses(
+                data, sr,
+                max_pause_ms=self.pacing["max_pause_ms"],
+                lead_ms=self.pacing["lead_ms"],
+                tail_ms=self.pacing["tail_ms"],
+                threshold=self.pacing["threshold"],
+            )
+            if paced.size >= data.size:
+                return False
+            pcm = np.clip(np.round(paced * 32768.0), -32768, 32767).astype("<i2")
+            with wave.open(str(tmp), "wb") as out:
+                out.setnchannels(1)
+                out.setsampwidth(2)
+                out.setframerate(sr)
+                out.writeframes(pcm.tobytes())
+            tmp.replace(wav_path)
+            return True
+        except Exception as exc:
+            log.debug("Audio pacing skipped (%s): %s", type(exc).__name__, exc)
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+            return False
+
     def _cache_paths(self, text: str) -> tuple[Path, Path]:
         """Cache key must include the persona and its RVC voice parameters."""
         voice, rate, pitch, volume = self._edge_params()
@@ -493,6 +628,11 @@ class Speaker:
             parts += ["rvc", mc.get("model", "mellow"), mc.get("pitch", 8), mc.get("index_rate", 0.6), mc.get("protect", 0.33), mc.get("rms_mix_rate", 1.0), mc.get("filter_radius", 3), mc.get("f0method", "rmvpe"), mc.get("resample_sr", 0)]
         else:
             parts.append("edge-only")
+        pacing = self.pacing
+        if pacing["enabled"]:
+            parts += ["pacing", pacing["max_pause_ms"], pacing["lead_ms"], pacing["tail_ms"], f"{pacing['threshold']:.4f}"]
+        else:
+            parts.append("pacing-off")
         parts.append(text)
         key = "|".join(str(x) for x in parts)
         digest = hashlib.sha1(key.encode("utf-8")).hexdigest()[:24]
@@ -551,6 +691,8 @@ class Speaker:
                         edge_wav.replace(wav_path)
                         self.last_engine = "edge"
                         self.last_error = None
+                    # Apply pacing after the final voice (RVC or plain Edge) is ready.
+                    self._apply_pacing(wav_path)
                     self._prune_cache()
                     return wav_path
                 except Exception as exc:

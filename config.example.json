@@ -41,7 +41,7 @@
     "fallback_sapi": true,
     "maohe_edge": {
       "voice": "zh-CN-YunxiNeural",
-      "rate": "-8%",
+      "rate": "+20%",
       "pitch": "-3Hz",
       "volume": "+0%"
     },
@@ -50,6 +50,13 @@
       "min_level": 0.45
     },
     "max_chars": 180,
+    "pacing": {
+      "enabled": true,
+      "max_pause_ms": 240,
+      "lead_ms": 90,
+      "tail_ms": 180,
+      "threshold": 0.03
+    },
     "miku_rvc": {
       "enabled": true,
       "model": "mellow",
