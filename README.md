@@ -50,10 +50,11 @@
 
 ## 从源码启动
 
-在 PowerShell 中进入仓库目录（下面用占位目录名）：
+在 PowerShell 中获取源码并进入仓库目录：
 
 ```powershell
-cd <你放 NEXA-Agent 的目录>
+git clone https://github.com/LazyPasserby/NEXA-Agent.git
+cd NEXA-Agent
 
 # 1. 创建并启用独立 Python 环境
 py -3.13 -m venv .venv
@@ -80,7 +81,7 @@ notepad .env
 - **`tts.miku_rvc` / `tts.luotianyi_rvc`**：若不用本地 RVC，保持 `active_voice: "maohe"`，不必准备。想用则安装独立 RVC 环境、准备授权的声源权重，并修改模型名、`models_dir`、`python`、`device` 等。
 - **音频设备与界面**：`mic_device`、`tts_output_device` 默认 null 自动选择；可在实际运行时选择设备。首次启动不需要手填窗口坐标，位置由程序自己保存。`auto_start` 示例为 false，不擅自在你的电脑上加开机启动项。
 
-所有命令和路径都可以按自己的环境调整。安装若报某个包没有适用 wheel 或版本不可用，先检查 Python 版本和 Windows 架构；这些锁版本是开发机实测值，不保证覆盖未来所有 Python/驱动组合。
+以上是第一次在 Windows 上从源码运行的步骤；后续直接激活环境并 `.\.venv\Scripts\python.exe main.py` 即可。所有命令和路径都可以按自己的环境调整。安装若报某个包没有适用 wheel 或版本不可用，先检查 Python 版本和 Windows 架构；这些锁版本是开发机实测值，不保证覆盖未来所有 Python/驱动组合。
 
 ## DSH 模式与安全边界
 
