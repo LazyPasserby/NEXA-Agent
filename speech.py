@@ -1,0 +1,708 @@
+# -*- coding: utf-8 -*-
+"""Microphone capture, local SenseVoice ASR, Edge TTS with SAPI fallback."""
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import logging
+import os
+import queue
+import re
+import shutil
+import subprocess
+import threading
+import time
+import wave
+from collections import deque
+from pathlib import Path
+
+import numpy as np
+import sounddevice as sd
+
+from audio_guard import OutputVolumeGuard
+from config import CACHE, ROOT
+from miku_voice import MikuVoiceConverter, MikuVoiceError
+from personas import DEFAULT_PERSONA, PERSONA_ORDER, label as persona_label, normalize_persona
+
+log = logging.getLogger("kurisu.speech")
+
+VOICE_LABELS = {
+    "miku": "初音未来",
+    "luotianyi": "洛天依",
+    "maohe": "猫河",
+}
+
+
+
+def resolve_input_device(setting, logger=log) -> int | None:
+    """Resolve 'auto' to the physical array microphone, skipping virtual/loopback devices."""
+    devices = list(sd.query_devices())
+    hostapis = list(sd.query_hostapis())
+    inputs = [(i, d) for i, d in enumerate(devices) if d.get("max_input_channels", 0) > 0]
+    if isinstance(setting, int):
+        return setting
+    if isinstance(setting, str) and setting not in ("", "auto", "default"):
+        q = setting.lower()
+        candidates = []
+        for i, d in inputs:
+            ha = hostapis[d["hostapi"]]["name"]
+            if q in d["name"].lower():
+                score = 0 if "MME" in ha else 1
+                candidates.append((score, i, d["name"]))
+        if candidates:
+            candidates.sort()
+            logger.info("Selected configured microphone: [%s] %s", candidates[0][1], candidates[0][2])
+            return candidates[0][1]
+        logger.warning("Configured microphone '%s' not found; falling back to auto", setting)
+    if setting in (None, "default"):
+        try:
+            default = sd.default.device[0]
+            if default is not None and default >= 0:
+                return int(default)
+        except Exception:
+            pass
+    blocked = ("cable", "vb-audio", "voicemeeter", "stereo mix", "映射器", "mapper", "line in", "虚拟", "virtual", "waves link", "aux")
+    best = None
+    for i, d in inputs:
+        name = d["name"].lower()
+        ha = hostapis[d["hostapi"]]["name"]
+        if any(b in name for b in blocked):
+            continue
+        if "MME" not in ha:
+            continue
+        score = 10
+        if "阵列麦克风" in name or "array microphone" in name or "microphone array" in name:
+            score = 0
+        elif "麦克风" in name or "microphone" in name or "mic" in name:
+            score = 2
+        if score < 10:
+            best = (score, i, d["name"])
+            break
+    if best:
+        logger.info("Auto-selected physical microphone: [%s] %s", best[1], best[2])
+        return best[1]
+    try:
+        default = sd.default.device[0]
+        if default is not None and default >= 0:
+            logger.warning("No physical microphone matched; using system default input [%s]", default)
+            return int(default)
+    except Exception:
+        pass
+    return None
+
+
+class SenseVoiceASR:
+    def __init__(self, model: Path | None = None, tokens: Path | None = None, num_threads: int = 4):
+        import sherpa_onnx
+        model = model or (ROOT / "models" / "sensevoice" / "model.int8.onnx")
+        tokens = tokens or (ROOT / "models" / "sensevoice" / "tokens.txt")
+        t = time.time()
+        self.recognizer = sherpa_onnx.OfflineRecognizer.from_sense_voice(
+            model=str(model), tokens=str(tokens), num_threads=num_threads, use_itn=True, language="zh", debug=False, provider="cpu",
+        )
+        self.load_seconds = time.time() - t
+
+    def transcribe(self, audio: np.ndarray, sample_rate: int = 16000) -> str:
+        audio = np.ascontiguousarray(audio, dtype=np.float32)
+        stream = self.recognizer.create_stream()
+        stream.accept_waveform(sample_rate, audio)
+        self.recognizer.decode_stream(stream)
+        return (stream.result.text or "").strip()
+
+
+class SpeechListener:
+    """Always-on energy+WebRTC VAD endpointing; transcribes one utterance after each enable()."""
+
+    def __init__(self, cfg: dict, asr: SenseVoiceASR, on_utterance, on_error=None, input_device=None):
+        self.cfg = cfg
+        vcfg = cfg.get("vad", {})
+        self.sr = 16000
+        self.min_threshold = float(vcfg.get("min_threshold", 0.006))
+        self.vad_mode = max(0, min(3, int(vcfg.get("vad_mode", 2))))
+        self.preferred_capture_sr = int(vcfg.get("capture_sr", 44100) or 44100)
+        self.end_silence_ms = int(vcfg.get("end_silence_ms", 620))
+        self.max_utterance_sec = float(vcfg.get("max_utterance_sec", 11))
+        self.min_speech_ms = int(vcfg.get("min_speech_ms", 260))
+        self.asr = asr
+        self.on_utterance = on_utterance
+        self.on_error = on_error
+        self.device = resolve_input_device(input_device if input_device is not None else cfg.get("mic_device", "auto"))
+        self.enabled = threading.Event()
+        self.stop_event = threading.Event()
+        self.q: queue.Queue = queue.Queue(maxsize=400)
+        self._capturing = False
+        self._reset_needed = True
+        self.level = 0.0
+        self.capture_sr = self.sr
+        self.stream: sd.InputStream | None = None
+        self._thread: threading.Thread | None = None
+        self._vad = None
+        self._last_asr_ms = 0
+        self._error_reported = False
+
+    def start(self) -> None:
+        try:
+            import webrtcvad
+            self._vad = webrtcvad.Vad(self.vad_mode)
+        except Exception as exc:
+            log.warning("WebRTC VAD unavailable (%s); using energy-only VAD", exc)
+            self._vad = None
+        params = sd.query_devices(self.device) if self.device is not None else sd.query_devices(kind="input")
+        name = params.get("name", "默认输入")
+        # At 16 kHz the MME array microphone picks up noticeably less room sound
+        # than at its native 44.1/48 kHz rate.  Capture at 44.1 kHz and resample
+        # each 30 ms block to 16 kHz for WebRTC VAD + SenseVoice.
+        self.capture_sr = 0
+        for candidate in (self.preferred_capture_sr, self.sr, int(params.get("default_samplerate", 48000))):
+            try:
+                sd.check_input_settings(device=self.device, channels=1, dtype="float32", samplerate=candidate)
+                self.capture_sr = int(candidate)
+                break
+            except Exception:
+                continue
+        if not self.capture_sr:
+            raise RuntimeError("No supported microphone sample rate found")
+        self._frame_out = int(round(self.capture_sr * 0.03))
+        self._frame_in = int(round(self.sr * 0.03))
+        self.stream = sd.InputStream(
+            device=self.device, channels=1, dtype="float32", samplerate=self.capture_sr, blocksize=self._frame_out,
+            callback=self._callback, finished_callback=self._on_finished,
+        )
+        self.stream.start()
+        self._thread = threading.Thread(target=self._run, name="speech-listener", daemon=True)
+        self._thread.start()
+        log.info("Microphone ready: [%s] %s at %s Hz", self.device, name, self.capture_sr)
+
+    def _on_finished(self) -> None:
+        if not self.stop_event.is_set() and self.on_error and not self._error_reported:
+            self._error_reported = True
+            self.on_error("麦克风好像断开了，请检查输入设备后重启助手。")
+
+    def _callback(self, indata, frames, time_info, status) -> None:
+        if status:
+            pass
+        if not self.enabled.is_set() or not self._capturing:
+            return
+        try:
+            mono = indata[:, 0]
+            rms = float(np.sqrt(np.mean(np.square(mono)))) if len(mono) else 0.0
+            self.level = min(1.0, rms * 14.0)
+            if self.capture_sr != self.sr:
+                # Linear resampling of each 30 ms block to 16 kHz.
+                mono = np.interp(np.arange(self._frame_in) * (len(mono) / self._frame_in), np.arange(len(mono)), mono).astype(np.float32)
+            # PortAudio reuses its callback buffer: always keep an owned copy in the queue.
+            frame = np.array(mono[: self._frame_in], dtype=np.float32, copy=True)
+            if len(frame) == self._frame_in:
+                self.q.put_nowait(frame)
+        except queue.Full:
+            pass
+        except Exception as exc:
+            log.debug("audio callback error: %s", exc)
+
+    def enable(self) -> None:
+        while True:
+            try:
+                self.q.get_nowait()
+            except queue.Empty:
+                break
+        self._reset_needed = True
+        self._capturing = True
+        self.level = 0.0
+        self.enabled.set()
+
+    def disable(self) -> None:
+        self.enabled.clear()
+        self._capturing = False
+        self.level = 0.0
+
+    def close(self) -> None:
+        self.stop_event.set()
+        self.disable()
+        if self.stream is not None:
+            try:
+                self.stream.stop()
+                self.stream.close()
+            except Exception:
+                pass
+        if self._thread is not None:
+            self._thread.join(timeout=1.0)
+
+    def _run(self) -> None:
+        end_frames = max(5, int(self.end_silence_ms / 30))
+        max_frames = int(self.max_utterance_sec * 1000 / 30)
+        prebuffer: deque[np.ndarray] = deque(maxlen=9)
+        audio: list[np.ndarray] = []
+        voiced_run = 0
+        speech_voiced = 0
+        silence_run = 0
+        speaking = False
+        while not self.stop_event.is_set():
+            try:
+                frame = self.q.get(timeout=0.1)
+            except queue.Empty:
+                continue
+            if not self.enabled.is_set() or not self._capturing:
+                prebuffer.clear()
+                audio.clear()
+                voiced_run = speech_voiced = silence_run = 0
+                speaking = False
+                continue
+            if self._reset_needed:
+                self._reset_needed = False
+                prebuffer.clear()
+                audio.clear()
+                voiced_run = speech_voiced = silence_run = 0
+                speaking = False
+            rms = float(np.sqrt(np.mean(np.square(frame))))
+            is_voice = rms >= self.min_threshold
+            if is_voice and self._vad is not None:
+                try:
+                    pcm = (np.clip(frame, -1.0, 1.0) * 32767.0).astype("<i2").tobytes()
+                    is_voice = bool(self._vad.is_speech(pcm, self.sr))
+                except Exception:
+                    pass
+            prebuffer.append(frame)
+            if not speaking:
+                if is_voice:
+                    voiced_run += 1
+                else:
+                    voiced_run = 0
+                if voiced_run >= 3:
+                    speaking = True
+                    audio = list(prebuffer)
+                    silence_run = 0
+                    speech_voiced = voiced_run
+            else:
+                audio.append(frame)
+                if is_voice:
+                    speech_voiced += 1
+                    silence_run = 0
+                else:
+                    silence_run += 1
+                if silence_run >= end_frames or len(audio) >= max_frames:
+                    voiced_ms = speech_voiced * 30
+                    if voiced_ms < self.min_speech_ms:
+                        # Too short: treat as a cough/click, keep listening.
+                        speaking = False
+                        audio = []
+                        prebuffer.clear()
+                        voiced_run = speech_voiced = silence_run = 0
+                        continue
+                    self._capturing = False
+                    self.enabled.clear()
+                    self.level = 0.0
+                    try:
+                        pcm_audio = np.concatenate(audio).astype(np.float32)
+                        t0 = time.time()
+                        text = self.asr.transcribe(pcm_audio, self.sr)
+                        self._last_asr_ms = int((time.time() - t0) * 1000)
+                        log.info("Heard (%sms, %.1fs): %s", self._last_asr_ms, len(pcm_audio) / self.sr, text)
+                        if self.on_utterance:
+                            # Also report empty results so the controller can re-arm the microphone.
+                            self.on_utterance(text or "")
+                    except Exception as exc:
+                        log.exception("ASR failed: %s", exc)
+                        if self.on_error:
+                            self.on_error("我刚才没听清，可以再说一遍吗？")
+                    speaking = False
+                    audio = []
+                    prebuffer.clear()
+                    voiced_run = speech_voiced = silence_run = 0
+
+
+class Speaker:
+    """Three selectable voices: Miku / Luo Tianyi (RVC) and Maohe (Edge), with SAPI fallback."""
+
+    def __init__(self, cfg: dict, on_speaking=None, output_device=None, cache_dir: Path | None = None):
+        tcfg = cfg.get("tts", {})
+        self.cfg = cfg
+        self.engine = tcfg.get("engine", "edge")
+        self.voice = tcfg.get("voice", "zh-CN-XiaoyiNeural")
+        self.rate = tcfg.get("rate", "+0%")
+        self.pitch = tcfg.get("pitch", "+0Hz")
+        self.volume = tcfg.get("volume", "+0%")
+        self.max_chars = int(tcfg.get("max_chars", 180))
+        self.fallback_sapi = bool(tcfg.get("fallback_sapi", True))
+        guard_cfg = tcfg.get("volume_guard") or {}
+        self.volume_guard = OutputVolumeGuard(
+            output_device=(cfg.get("tts_output_device") if output_device is None else output_device),
+            enabled=bool(guard_cfg.get("enabled", True)),
+            min_level=float(guard_cfg.get("min_level", 0.45)),
+        )
+        self.on_speaking = on_speaking
+        self.output_device = cfg.get("tts_output_device") if output_device is None else output_device
+        self.cache_dir = cache_dir or (CACHE / "tts")
+        self.cache_dir.mkdir(parents=True, exist_ok=True)
+        self.ffmpeg = self._find_ffmpeg()
+        self._synth_lock = threading.Lock()
+        self._speaking = False
+        self.last_engine: str | None = None
+        self.last_error: str | None = None
+
+        # ---- voice configurations -------------------------------------------------
+        tts = cfg.setdefault("tts", {})
+        # RVC voices. Any legacy kurisu_sovits entry is ignored; Maohe is configured below.
+        self.voice_cfgs: dict[str, dict] = {"miku": dict(tts.get("miku_rvc") or {})}
+        # Luo Tianyi reuses the RVC runtime settings of Miku and only overrides model/pitch.
+        luo = dict(self.voice_cfgs["miku"])
+        luo.pop("enabled", None)
+        luo.pop("pth", None)
+        luo.pop("index", None)
+        luo.update(tts.get("luotianyi_rvc") or {})
+        luo.setdefault("model", "luotianyi")
+        luo.setdefault("models_dir", str(ROOT / "models" / "luotianyi_rvc"))
+        luo.setdefault("pitch", 4)
+        self.voice_cfgs["luotianyi"] = luo
+        # Maohe is an Edge-only voice: no RVC model or GPU worker is needed.
+        # Keep its own recommended delivery settings so the other voices are untouched.
+        maohe = {
+            "voice": "zh-CN-YunxiNeural",
+            "rate": "-8%",
+            "pitch": "-3Hz",
+            "volume": "+0%",
+        }
+        maohe.update(tts.get("maohe_edge") or {})
+        self.edge_cfgs: dict[str, dict] = {"maohe": maohe}
+
+        # Removed/unknown active_voice values fall back to the default Miku voice.
+        chosen = normalize_persona(cfg.get("active_voice")) or DEFAULT_PERSONA
+        self.persona = chosen
+        self.miku: MikuVoiceConverter | None = None
+        self.miku_enabled = False
+        self.miku_cfg = self.voice_cfgs["miku"]
+        self._install(self.persona, announce=False)
+
+    # ---- converter bookkeeping -------------------------------------------------
+    def _new_converter(self, persona: str) -> MikuVoiceConverter:
+        return MikuVoiceConverter(self.voice_cfgs[persona], logger=logging.getLogger("kurisu.miku"))
+
+    def _edge_params(self, persona: str | None = None) -> tuple[str, str, str, str]:
+        """Return the Edge voice, rate, pitch and volume for the active persona."""
+        persona = persona or self.persona
+        cfg = self.edge_cfgs.get(persona)
+        if cfg:
+            return (
+                str(cfg.get("voice", self.voice)),
+                str(cfg.get("rate", self.rate)),
+                str(cfg.get("pitch", self.pitch)),
+                str(cfg.get("volume", self.volume)),
+            )
+        return self.voice, self.rate, self.pitch, self.volume
+
+    def _install(self, persona: str, announce: bool = True) -> tuple[bool, str]:
+        """Create the RVC converter for persona (the heavy model still loads lazily)."""
+        if persona not in self.voice_cfgs:
+            self._close_converters()
+            self.miku = None
+            self.miku_enabled = False
+            self.miku_cfg = {}
+            self.persona = persona
+            self.last_error = None
+            if announce:
+                log.info("Voice switched to %s (%s, Edge voice only)", persona_label(persona), persona)
+            return True, "edge"
+        cfg = self.voice_cfgs[persona]
+        candidate = self._new_converter(persona)
+        ok, why = candidate.available()
+        if not ok:
+            self.last_error = f"{persona} unavailable: {why}"
+            log.warning("Voice %s unavailable, will use Edge/SAPI voice: %s", persona, why)
+        self.miku = candidate
+        self.miku_enabled = True
+        self.miku_cfg = cfg
+        cfg["enabled"] = True
+        self.persona = persona
+        if announce:
+            log.info("Voice switched to %s (%s)", persona_label(persona), persona)
+        return ok, why
+
+    def _close_converters(self) -> None:
+        old = self.miku
+        self.miku = None
+        self.miku_enabled = False
+        if old is not None:
+            try:
+                old.close()
+            except Exception:
+                pass
+
+    def voice_preset(self) -> str:
+        return self.persona
+
+    def set_voice(self, preset: str) -> tuple[bool, str]:
+        """Switch voice live. Returns (ok, label-or-reason). Never raises for a bad preset."""
+        persona = normalize_persona(preset)
+        if persona is None:
+            return False, "这个声音已经停用或不存在"
+        with self._synth_lock:
+            if persona == self.persona:
+                if persona not in self.voice_cfgs:
+                    return True, persona_label(persona)
+                if self.miku is not None and self.miku.is_alive():
+                    return True, persona_label(persona)
+            # Edge-only personas do not load a GPU model. Verify the preset,
+            # release any RVC worker, then make the lightweight switch.
+            if persona not in self.voice_cfgs:
+                candidate_cfg = self.edge_cfgs.get(persona)
+                if not candidate_cfg or not str(candidate_cfg.get("voice") or "").strip():
+                    self.last_error = f"{persona} unavailable: no Edge voice configured"
+                    return False, "这个声音缺少可用的语音配置"
+                self._close_converters()
+                self.miku = None
+                self.miku_enabled = False
+                self.miku_cfg = {}
+                self.persona = persona
+                self.last_error = None
+                self.cfg["active_voice"] = persona
+                tts = self.cfg.setdefault("tts", {})
+                tts["maohe_edge"] = candidate_cfg
+                log.info("Voice switched to %s (%s, Edge voice only)", persona_label(persona), persona)
+                return True, persona_label(persona)
+            # Verify the new assets before touching the voice that is currently working.
+            candidate = self._new_converter(persona)
+            ok, why = candidate.available()
+            if not ok:
+                self.last_error = f"{persona} unavailable: {why}"
+                try:
+                    candidate.close()
+                except Exception:
+                    pass
+                return False, why
+            # Only one heavy TTS converter may hold the 8 GB GPU: close the old one first.
+            self._close_converters()
+            candidate_cfg = self.voice_cfgs[persona]
+            candidate_cfg["enabled"] = True
+            self.miku = candidate
+            self.miku_enabled = True
+            self.miku_cfg = candidate_cfg
+            self.persona = persona
+            self.last_error = None
+            self.cfg["active_voice"] = persona
+            tts = self.cfg.setdefault("tts", {})
+            tts["miku_rvc"] = self.voice_cfgs["miku"]
+            tts["luotianyi_rvc"] = self.voice_cfgs["luotianyi"]
+            log.info("Voice switched to %s (%s)", persona_label(persona), persona)
+            return True, persona_label(persona)
+
+    def _cache_paths(self, text: str) -> tuple[Path, Path]:
+        """Cache key must include the persona and its RVC voice parameters."""
+        voice, rate, pitch, volume = self._edge_params()
+        parts = [self.engine, voice, rate, pitch, volume, "persona", self.persona]
+        mc = self.voice_cfgs.get(self.persona)
+        if mc is not None:
+            parts += ["rvc", mc.get("model", "mellow"), mc.get("pitch", 8), mc.get("index_rate", 0.6), mc.get("protect", 0.33), mc.get("rms_mix_rate", 1.0), mc.get("filter_radius", 3), mc.get("f0method", "rmvpe"), mc.get("resample_sr", 0)]
+        else:
+            parts.append("edge-only")
+        parts.append(text)
+        key = "|".join(str(x) for x in parts)
+        digest = hashlib.sha1(key.encode("utf-8")).hexdigest()[:24]
+        return self.cache_dir / f"{digest}.wav", self.cache_dir / f"{digest}.mp3"
+
+    def synthesize(self, text: str) -> Path:
+        """Return a cached/created mono 16-bit wav for the given text. Raises on failure."""
+        text = self._clean_for_speech(text)
+        if not text:
+            raise ValueError("empty speech text")
+        wav_path, mp3_path = self._cache_paths(text)
+        with self._synth_lock:
+            if wav_path.exists() and wav_path.stat().st_size > 100:
+                self.last_engine = f"{self.persona}-cache"
+                return wav_path
+            if self.engine == "edge":
+                try:
+                    import edge_tts
+                    voice, rate, pitch, volume = self._edge_params()
+
+                    async def _make():
+                        comm = edge_tts.Communicate(text, voice, rate=rate, pitch=pitch, volume=volume)
+                        await comm.save(str(mp3_path))
+
+                    asyncio.run(asyncio.wait_for(_make(), timeout=14))
+                    if not mp3_path.exists() or mp3_path.stat().st_size < 500:
+                        raise RuntimeError("empty edge-tts audio")
+                    if not self.ffmpeg:
+                        raise RuntimeError("ffmpeg not found")
+                    # Keep a .wav extension so ffmpeg can infer the output muxer.
+                    tmp = wav_path.with_suffix(".tmp.wav")
+                    proc = subprocess.run(
+                        [self.ffmpeg, "-y", "-loglevel", "error", "-i", str(mp3_path), "-ar", "24000", "-ac", "1", "-sample_fmt", "s16", "-f", "wav", str(tmp)],
+                        capture_output=True, timeout=20, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                    )
+                    if proc.returncode != 0 or not tmp.exists() or tmp.stat().st_size < 100:
+                        raise RuntimeError("ffmpeg decode failed")
+                    edge_wav = wav_path.with_name(wav_path.stem + ".edge.wav")
+                    tmp.replace(edge_wav)
+                    try:
+                        mp3_path.unlink()
+                    except OSError:
+                        pass
+                    if self.persona in self.voice_cfgs and self.miku_enabled and self.miku is not None:
+                        try:
+                            self.miku.convert(edge_wav, wav_path)
+                            self.last_engine = f"{self.persona}-rvc"
+                            self.last_error = None
+                        except Exception as exc:
+                            # Never leave the assistant mute: keep the original Edge voice as fallback.
+                            self.last_error = f"rvc: {type(exc).__name__}: {exc}"
+                            log.warning("RVC voice conversion failed, falling back to Edge voice: %s", self.last_error)
+                            shutil.copyfile(edge_wav, wav_path)
+                            self.last_engine = "edge-fallback"
+                    else:
+                        edge_wav.replace(wav_path)
+                        self.last_engine = "edge"
+                        self.last_error = None
+                    self._prune_cache()
+                    return wav_path
+                except Exception as exc:
+                    self.last_error = f"edge: {type(exc).__name__}: {exc}"
+                    log.warning("Edge TTS failed, will use SAPI fallback: %s", self.last_error)
+                    try:
+                        mp3_path.unlink()
+                    except OSError:
+                        pass
+            elif self.engine != "sapi":
+                self.last_error = "unknown tts engine"
+            if not self.fallback_sapi:
+                raise RuntimeError(self.last_error or "TTS unavailable")
+            raise SapiFallback(self._clean_for_speech(text))
+
+    @property
+    def is_speaking(self) -> bool:
+        return self._speaking
+
+    @staticmethod
+    def _find_ffmpeg() -> str | None:
+        found = shutil.which("ffmpeg")
+        if found:
+            return found
+        local = Path(os.environ.get("LOCALAPPDATA", ""))
+        base = local / "Microsoft" / "WinGet" / "Packages"
+        if base.exists():
+            for p in base.glob("yt-dlp.FFmpeg*/**/ffmpeg.exe"):
+                return str(p)
+        return None
+
+    def _clean_for_speech(self, text: str) -> str:
+        text = (text or "").strip()
+        text = re.sub(r"```.*?```", "", text, flags=re.S)
+        text = re.sub(r"`([^`]*)`", r"\1", text)
+        text = text.replace("**", "").replace("__", "").replace("###", "").replace("##", "").replace("#", "")
+        text = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", text)
+        text = re.sub(r"https?://\S+", "网页链接", text)
+        text = re.sub(r"[\U0001F300-\U0001FAFF\u2600-\u27BF]", "", text)
+        text = re.sub(r"\s+", " ", text).strip()
+        if len(text) > self.max_chars:
+            cut = text[: self.max_chars]
+            m = list(re.finditer(r"[。！？!?；;，,]", cut))
+            if m and m[-1].start() >= self.max_chars * 0.55:
+                cut = cut[: m[-1].end()]
+            text = cut.rstrip("，,、；;：: ") + "。"
+        return text
+
+    def _prune_cache(self) -> None:
+        try:
+            files = sorted(self.cache_dir.glob("*.wav"), key=lambda p: p.stat().st_mtime, reverse=True)
+            for old in files[140:]:
+                old.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    def _sapi_speak(self, text: str) -> None:
+        import pythoncom
+        import win32com.client
+        pythoncom.CoInitialize()
+        try:
+            voice = win32com.client.Dispatch("SAPI.SpVoice")
+            try:
+                voices = voice.GetVoices()
+                chosen = None
+                for i in range(voices.Count):
+                    tok = voices.Item(i)
+                    desc = str(tok.GetDescription())
+                    if any(k in desc.lower() for k in ("chinese", "中文", "huihui", "yaoyao", "kangkang", "xiaoxiao", "xiaoyi")):
+                        chosen = tok
+                        break
+                if chosen is not None:
+                    voice.Voice = chosen
+            except Exception:
+                pass
+            voice.Speak(text, 0)
+            self.last_engine = "sapi"
+        finally:
+            pythoncom.CoUninitialize()
+
+    def speak(self, text: str) -> bool:
+        text = self._clean_for_speech(text)
+        if not text:
+            return False
+        self._speaking = True
+        if self.on_speaking:
+            try:
+                self.on_speaking(True)
+            except Exception:
+                pass
+        ok = False
+        try:
+            with self.volume_guard:
+                try:
+                    wav_path = self.synthesize(text)
+                    with wave.open(str(wav_path), "rb") as wf:
+                        sr = wf.getframerate()
+                        channels = wf.getnchannels()
+                        raw = wf.readframes(wf.getnframes())
+                    data = np.frombuffer(raw, dtype="<i2").astype(np.float32) / 32768.0
+                    if channels > 1:
+                        data = data.reshape(-1, channels).mean(axis=1)
+                    sd.play(data, sr, device=self.output_device, blocking=False)
+                    sd.wait()
+                    ok = True
+                except SapiFallback as fallback:
+                    self._sapi_speak(fallback.text)
+                    ok = True
+                except Exception as exc:
+                    self.last_error = f"{type(exc).__name__}: {exc}"
+                    log.error("TTS playback failed: %s", self.last_error)
+                    if self.fallback_sapi:
+                        try:
+                            self._sapi_speak(text)
+                            ok = True
+                        except Exception as exc2:
+                            log.error("SAPI fallback also failed: %s", type(exc2).__name__)
+        finally:
+            self._speaking = False
+            if self.on_speaking:
+                try:
+                    self.on_speaking(False)
+                except Exception:
+                    pass
+        return ok
+
+    def warmup(self, texts: list[str] | None = None) -> None:
+        for t in texts or ["我在，请说。"]:
+            try:
+                self.synthesize(t)
+            except Exception:
+                pass
+        # Cached greetings above return before touching the voice model. Start the
+        # active worker explicitly so the first new sentence does not pay the load cost.
+        persona = getattr(self, "persona", None)
+        # A missing persona belongs to lightweight legacy test doubles; real Speakers
+        # always set it. Edge-only Maohe has no RVC worker to warm.
+        uses_rvc = persona is None or persona in getattr(self, "voice_cfgs", {})
+        if uses_rvc and getattr(self, "miku_enabled", False) and getattr(self, "miku", None) is not None:
+            try:
+                self.miku.ensure_started()
+            except Exception as exc:
+                self.last_error = f"rvc warmup: {type(exc).__name__}: {exc}"
+                log.warning("RVC voice worker warmup failed, will retry on first use: %s", self.last_error)
+
+    def close(self) -> None:
+        self._close_converters()
+
+
+class SapiFallback(Exception):
+    """Raised when only the native Windows SAPI voice can be used."""
+
+    def __init__(self, text: str):
+        super().__init__(text)
+        self.text = text

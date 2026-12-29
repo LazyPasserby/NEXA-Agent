@@ -1,0 +1,117 @@
+{
+  "assistant_name": "NEXA Agent",
+  "wake_words": {
+    "miku": [
+      "初音未来",
+      "初音",
+      "miku"
+    ],
+    "luotianyi": [
+      "洛天依",
+      "天依",
+      "luotianyi"
+    ],
+    "maohe": [
+      "猫河",
+      "猫河同学"
+    ]
+  },
+  "hotkey": "<ctrl>+<alt>+<space>",
+  "hotkey_display": "Ctrl+Alt+Space",
+  "mouse_double_middle": true,
+  "wake_enabled": true,
+  "mic_device": null,
+  "tts_output_device": null,
+  "vad": {
+    "min_threshold": 0.0025,
+    "capture_sr": 44100,
+    "vad_mode": 2,
+    "end_silence_ms": 620,
+    "max_utterance_sec": 11,
+    "min_speech_ms": 260
+  },
+  "listen_timeout_sec": 12,
+  "confirm_timeout_sec": 30,
+  "tts": {
+    "engine": "edge",
+    "voice": "zh-CN-XiaoyiNeural",
+    "rate": "+0%",
+    "pitch": "+0Hz",
+    "volume": "+0%",
+    "fallback_sapi": true,
+    "maohe_edge": {
+      "voice": "zh-CN-YunxiNeural",
+      "rate": "-8%",
+      "pitch": "-3Hz",
+      "volume": "+0%"
+    },
+    "volume_guard": {
+      "enabled": true,
+      "min_level": 0.45
+    },
+    "max_chars": 180,
+    "miku_rvc": {
+      "enabled": true,
+      "model": "mellow",
+      "python": "rvc_venv\\Scripts\\python.exe",
+      "worker_script": "miku_worker.py",
+      "models_dir": "models\\miku_rvc",
+      "device": "cuda:0",
+      "rvc_version": "v2",
+      "pitch": 8,
+      "index_rate": 0.6,
+      "protect": 0.33,
+      "rms_mix_rate": 1,
+      "filter_radius": 3,
+      "f0method": "rmvpe",
+      "resample_sr": 0,
+      "load_timeout_sec": 120,
+      "timeout_sec": 90
+    },
+    "luotianyi_rvc": {
+      "model": "luotianyi",
+      "python": "rvc_venv\\Scripts\\python.exe",
+      "worker_script": "miku_worker.py",
+      "models_dir": "models\\luotianyi_rvc",
+      "device": "cuda:0",
+      "rvc_version": "v2",
+      "pitch": 4,
+      "index_rate": 0.6,
+      "protect": 0.33,
+      "rms_mix_rate": 1,
+      "filter_radius": 3,
+      "f0method": "rmvpe",
+      "resample_sr": 0,
+      "load_timeout_sec": 120,
+      "timeout_sec": 90,
+      "enabled": true
+    }
+  },
+  "dsh": {
+    "enabled": true,
+    "prefer_dsh": true,
+    "runtime_exe": "C:\\Path\\To\\DSH-NEXT\\DSH NEXT.exe",
+    "bin_js": "C:\\Path\\To\\DSH-NEXT\\app.asar\\dsh\\lib\\bin.js",
+    "install_dir": "C:\\Path\\To\\DSH-NEXT",
+    "home": "dsh_home",
+    "workdir": ".",
+    "permission_mode": "danger-full-access",
+    "approval_policy": "never",
+    "task_timeout_sec": 600,
+    "model_label": "DeepSeek V4.1 Flash",
+    "session_file": "data\\dsh_session.json"
+  },
+  "llm": {
+    "enabled": false,
+    "max_rounds": 6,
+    "timeout_sec": 45
+  },
+  "ui": {
+    "show": true,
+    "always_on_top": true,
+    "compact_mode": false,
+    "hud_scale": 1.2
+  },
+  "auto_start": false,
+  "active_voice": "maohe"
+}

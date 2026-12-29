@@ -1,0 +1,48 @@
+# ===== 密钥和本机配置：绝不提交 =====
+.env
+.env.*
+!.env.example
+config.json
+*.local.json
+*.secrets.*
+
+# ===== 运行数据、日志和聊天隐私 =====
+data/
+logs/
+screenshots/
+dsh_home/
+_cache/
+_runtime/
+assets/
+models/
+models_*/
+samples/
+tools/
+transcript*.json
+*.log
+*.tmp
+
+# ===== Python / 虚拟环境 / 缓存 =====
+.venv/
+venv/
+rvc_venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+
+# ===== 编辑器/系统 =====
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# ===== 文档：只发布挑选过的界面截图；内部开发日志和个人截图留在本机 =====
+docs/*
+!docs/NEXA-Agent-实测.png
+!docs/NEXA-Agent-洛天依.png
+!docs/NEXA-Agent-猫河.png
+!docs/NEXA-对话记录.png

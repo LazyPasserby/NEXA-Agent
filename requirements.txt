@@ -1,0 +1,20 @@
+# NEXA Agent — 主程序直接依赖（Python 3.13，Windows 11）
+# 安装：.venv\Scripts\python.exe -m pip install -r requirements.txt
+# 复杂任务的“大脑”复用本机 E:\DSH-NEXT（DSH NEXT.exe headless），不额外安装 Python SDK；
+# DSH 主模型从本机 .env 的 DEEPSEEK_API_KEY 读取凭据。requests 保留给旧版兼容客户端。
+# 初音换声不装在这里：它使用独立的 rvc_venv（Python 3.10 + PyTorch CUDA + rvc-python 等），
+# 由 rvc_venv\Scripts\python.exe -m pip install ... 维护；两边不要混装。
+edge-tts==7.4.3
+numpy==2.5.5
+pillow==13.0.0
+pynput==1.8.2
+pypinyin==0.56.0
+pystray==0.19.5
+pywin32==312
+requests==2.34.2
+sherpa-onnx==2.0.4
+sounddevice==0.5.6
+webrtcvad-wheels==2.0.14.post1
+pycaw==20260927
+comtypes==1.5.1
+psutil==7.2.2
