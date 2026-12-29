@@ -15,12 +15,13 @@ import threading
 import time
 from typing import Any, Callable
 
-from config import ASSETS, load_config, save_config, setup_logging
+from config import ASSETS, DATA, load_config, save_config, setup_logging
 from dsh_agent import DshAgent
 from engine import AssistantEngine, EngineReply
 from llm import LLMClient
 from personas import WAKE_DISPLAY, line as persona_line, normalize_persona
 from speech import SenseVoiceASR, Speaker, SpeechListener
+from token_usage import TokenLedger
 from tools import ToolRegistry
 from ui import AssistantUI
 
@@ -82,6 +83,14 @@ class Controller:
         method = getattr(self.ui, "record_transcript", None)
         if callable(method):
             self.ui.schedule(method, role, text)
+
+    def _record_token_usage(self, usage) -> None:
+        """可选界面能力：这次回复真实回报的 token 数交给界面记账；没有回报就不记。"""
+        if usage is None:
+            return
+        method = getattr(self.ui, "record_token_usage", None)
+        if callable(method):
+            self.ui.schedule(method, usage)
 
     def start(self) -> None:
         self.worker = threading.Thread(target=self._loop, name="kurisu-controller", daemon=True)
@@ -629,6 +638,7 @@ class Controller:
         self._record_transcript("user", text)
         if not reply.text:
             reply.text = self._line("empty_reply", "好的。")
+        self._record_token_usage(getattr(reply, "usage", None))
         self._speak_result(reply)
 
     def _speak_result(self, reply: EngineReply) -> None:
@@ -817,6 +827,7 @@ def _start_tray(ui: AssistantUI, controller: Controller, on_quit: Callable[[], N
         menu = pystray.Menu(
             pystray.MenuItem("显示助手", action(lambda: ui.schedule(controller.submit, "show")), default=True),
             pystray.MenuItem("打开对话记录", action(lambda: ui.schedule(ui.open_history))),
+            pystray.MenuItem("Token 用量", action(lambda: ui.schedule(ui.open_token_usage))),
             pystray.MenuItem("切换悬浮球 / 完整面板", action(lambda: ui.schedule(ui.toggle_compact))),
             pystray.MenuItem("开始说话 / 停止任务", action(lambda: ui.schedule(controller.request_button))),
             pystray.MenuItem("暂停 / 恢复语音唤醒", action(lambda: ui.schedule(controller.submit, "toggle_wake"))),
@@ -862,7 +873,14 @@ def main(argv: list[str] | None = None) -> int:
         tools = ToolRegistry(dry_run=False)
         llm = DshAgent(cfg) if cfg.get("dsh") else LLMClient(cfg)
         speaker = Speaker(cfg)
-        ui = AssistantUI(cfg, on_speak=lambda cmd: None, on_toggle_wake=lambda: None, on_hide=lambda: None)
+        token_ledger = TokenLedger(DATA / "token_usage.json")
+        if token_ledger.load_error:
+            log.warning("Token usage file could not be read: %s", token_ledger.load_error)
+        log.info("Token ledger loaded: total=%s turns=%s imported_sessions=%s",
+                 token_ledger.cumulative.total_tokens, token_ledger.turns,
+                 token_ledger.imported.get("sessions", 0))
+        ui = AssistantUI(cfg, on_speak=lambda cmd: None, on_toggle_wake=lambda: None, on_hide=lambda: None,
+                         token_ledger=token_ledger)
         controller = Controller(cfg, ui, tools, llm, speaker, mute=args.mute)
         # Wire UI buttons now that the controller exists.
         def on_speak(cmd: str) -> None:

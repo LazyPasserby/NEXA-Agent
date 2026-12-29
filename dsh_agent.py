@@ -28,6 +28,7 @@ from typing import Any, Callable
 from config import DATA
 from llm import LLMOutcome
 from personas import DEFAULT_PERSONA, get_persona, normalize_persona
+from token_usage import TokenUsage
 
 log = logging.getLogger("kurisu.dsh")
 
@@ -373,6 +374,7 @@ class DshAgent:
             "session_id": session_id, "final": None, "text": "", "error": "",
             "events": [], "saw_session": False, "cancelled": False,
             "timed_out": False, "unknown_session": False, "rc": None,
+            "usage": None,
         }
         if steer_ctx is not None:
             with self._state_lock:
@@ -470,6 +472,11 @@ class DshAgent:
                             self._emit("这一步做完了，正在继续思考…")
                         elif not result["saw_session"]:
                             self._emit(f"正在让 {self.model_label} 想一想…")
+                    elif phase == "step_end":
+                        step_usage = TokenUsage.from_mapping(ev.get("usage"))
+                        if step_usage is not None and not step_usage.is_zero:
+                            previous = result.get("usage")
+                            result["usage"] = step_usage if not isinstance(previous, TokenUsage) else previous + step_usage
                 elif kind == "tool_call":
                     tool = str(ev.get("tool") or "")
                     args = ev.get("input") if isinstance(ev.get("input"), dict) else {}
@@ -535,6 +542,11 @@ class DshAgent:
             return LLMOutcome(reply=persona.line("brain_offline", "我的 DeepSeek 大脑现在被关掉了，只能使用本地快捷指令。"), error="disabled")
         if not self._lock.acquire(blocking=False):
             return LLMOutcome(reply=persona.line("task_busy", "上一个任务还在进行，等它结束再叫我吧。"), error="busy")
+        usage = TokenUsage()
+
+        def outcome(**kwargs: Any) -> LLMOutcome:
+            return LLMOutcome(usage=usage if not usage.is_zero else None, **kwargs)
+
         try:
             with self._state_lock:
                 if not self._running:
@@ -546,8 +558,11 @@ class DshAgent:
             final: dict[str, Any] = {}
             for attempt in range(2):
                 if self._cancel.is_set():
-                    return LLMOutcome(reply=persona.line("task_cancelled", "好的，已取消这个任务。"), provider="dsh", tool_events=self._events_from(final))
+                    return outcome(reply=persona.line("task_cancelled", "好的，已取消这个任务。"), provider="dsh", tool_events=self._events_from(final))
                 final = self._run_attempt(task, sid)
+                attempt_usage = final.get("usage")
+                if isinstance(attempt_usage, TokenUsage):
+                    usage = usage + attempt_usage
                 if final.get("unknown_session") and sid and attempt == 0:
                     log.info("Saved DSH session %s was not found; starting a fresh one", sid)
                     self.reset_history()
@@ -559,9 +574,9 @@ class DshAgent:
                 break
             events = self._events_from(final)
             if final.get("cancelled") or self._cancel.is_set():
-                return LLMOutcome(reply=persona.line("task_cancelled", "好的，已取消这个任务。"), provider="dsh", tool_events=events)
+                return outcome(reply=persona.line("task_cancelled", "好的，已取消这个任务。"), provider="dsh", tool_events=events)
             if final.get("timed_out"):
-                return LLMOutcome(
+                return outcome(
                     reply=persona.line("task_timeout", "这个任务花的时间有点长，我先停在这里了。你可以把任务拆小一点再叫我。"),
                     provider="dsh", tool_events=events, error="timeout",
                 )
@@ -570,18 +585,18 @@ class DshAgent:
             kind = str(reason.get("kind") or "")
             text = _strip_markdown(str(fin.get("text") or final.get("text") or ""))
             if fin and kind == "completed" and text:
-                return LLMOutcome(reply=text, provider="dsh", tool_events=events)
+                return outcome(reply=text, provider="dsh", tool_events=events)
             if text and fin:
                 # Agent returned a final answer but reported it was not completed (e.g. needs input).
-                return LLMOutcome(reply=text, provider="dsh", tool_events=events, error=kind or "incomplete")
+                return outcome(reply=text, provider="dsh", tool_events=events, error=kind or "incomplete")
             log.error("DSH chat failed: %s", final.get("error") or "no final response")
-            return LLMOutcome(
+            return outcome(
                 reply=persona.line("brain_unreachable", "我的 DeepSeek 大脑暂时没连上。请检查网络，或者看看安装路径有没有变动。"),
                 provider="dsh", tool_events=events, error=final.get("error") or "no_final",
             )
         except Exception as exc:
             log.exception("DSH chat raised an exception")
-            return LLMOutcome(
+            return outcome(
                 reply=persona.line("task_error", "我调用 DeepSeek 大脑时出了点小差错，再试一次看看。"),
                 provider="dsh", error=str(exc),
             )

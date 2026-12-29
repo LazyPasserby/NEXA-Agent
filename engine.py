@@ -12,6 +12,7 @@ from config import clean_text, norm_for_match, strip_punct
 from llm import LLMClient
 from personas import DEFAULT_PERSONA, get_persona, normalize_persona
 from rules import local_parse
+from token_usage import TokenUsage
 from wake import WakeMatcher
 
 log = logging.getLogger("kurisu.engine")
@@ -27,6 +28,7 @@ class EngineReply:
     tool_events: list[dict[str, Any]] = field(default_factory=list)
     needs_confirmation: bool = False
     persona: str | None = None  # voice that should answer (set by wake word)
+    usage: TokenUsage | None = None
 
 
 YES_WORDS = {
@@ -275,7 +277,7 @@ class AssistantEngine:
             self.pending_at = time.monotonic()
             self.mode = "confirm"
             self._last_reply = msg
-            return EngineReply(kind="command", text=msg, mode=self.mode, used_llm=True, tool_events=events, needs_confirmation=True)
+            return EngineReply(kind="command", text=msg, mode=self.mode, used_llm=True, tool_events=events, needs_confirmation=True, usage=outcome.usage)
         if outcome.reply:
             self._last_reply = outcome.reply
             error = str(outcome.error or "").strip().lower().replace("-", "_").replace(" ", "_")
@@ -294,13 +296,13 @@ class AssistantEngine:
                 "Brain reply mode=%s awaiting_reply=%s error=%s",
                 self.mode, self.awaiting_reply, outcome.error,
             )
-            return EngineReply(kind="command", text=outcome.reply, mode=self.mode, used_llm=True, tool_events=events)
+            return EngineReply(kind="command", text=outcome.reply, mode=self.mode, used_llm=True, tool_events=events, usage=outcome.usage)
         if outcome.error == "disabled":
             reply = self._line("offline_unknown", "这个我本地还不会。我可以帮你打开应用、搜索网页、打字、按快捷键、截图和调节音量，换个说法试试看。")
         else:
             reply = self._line("cloud_error", "我的云端大脑暂时没连上。不过本地的打开应用、搜索网页、打字、截图和调节音量还能用，你可以换个说法。")
         self._last_reply = reply
-        return EngineReply(kind="command", text=reply, mode=self.mode, used_llm=True, tool_events=events)
+        return EngineReply(kind="command", text=reply, mode=self.mode, used_llm=True, tool_events=events, usage=outcome.usage)
 
     def _dsh_preferred(self) -> bool:
         return bool(getattr(self.llm, "prefer_dsh", False) and getattr(self.llm, "enabled", False))

@@ -13,6 +13,7 @@ from typing import Any
 import requests
 
 from personas import DEFAULT_PERSONA, get_persona, normalize_persona
+from token_usage import TokenUsage
 from tools import TOOL_SCHEMAS
 
 log = logging.getLogger("kurisu.llm")
@@ -35,6 +36,7 @@ class LLMOutcome:
     tool_events: list[dict[str, Any]] = field(default_factory=list)
     error: str | None = None
     provider: str | None = None
+    usage: TokenUsage | None = None
 
 
 class LLMClient:

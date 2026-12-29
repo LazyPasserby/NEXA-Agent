@@ -10,6 +10,7 @@ from tkinter import filedialog, messagebox
 from typing import Callable, Optional
 
 from transcript import LABELS, TranscriptEntry, TranscriptStore, format_time, format_transcript
+from token_usage import TokenLedger, format_tokens
 
 log = logging.getLogger("kurisu.history")
 FONT = "Microsoft YaHei UI"
@@ -31,13 +32,17 @@ class TranscriptWindow:
                  on_persist: Optional[Callable[..., None]] = None,
                  confirm_clear: Optional[Callable[[], bool]] = None,
                  choose_export: Optional[Callable[[str, str], object]] = None,
-                 show_error: Optional[Callable[[str, str], None]] = None):
+                 show_error: Optional[Callable[[str, str], None]] = None,
+                 token_ledger: Optional[TokenLedger] = None,
+                 on_open_token_usage: Optional[Callable[[], None]] = None):
         self.store = store
         self.ui_cfg = dict(ui_cfg or {})
         self._persist = on_persist or (lambda **kw: None)
         self._confirm_clear = confirm_clear
         self._choose_export = choose_export
         self._show_error = show_error
+        self._token_ledger = token_ledger
+        self._open_token_usage = on_open_token_usage
         self._raw: dict[int, TranscriptEntry] = {}
         self._context_entry: Optional[TranscriptEntry] = None
         self._matches: list[tuple[str, str]] = []
@@ -150,8 +155,11 @@ class TranscriptWindow:
                              bg=PAPER, fg=INK, activebackground=PAPER, activeforeground=INK,
                              selectcolor=PAPER, highlightthickness=0, font=(FONT, 9), cursor="hand2")
         pin.pack(side="right")
+        self.token_button = self._button(bar, self._token_button_text(), self._open_token_usage, padx=8)
+        self.token_button.pack(side="right", padx=(0, 10))
 
         # 操作按钮单独一行，窗口缩到最小宽度时也不会被挤出右边界。
+
         actions = tk.Frame(win, bg=PAPER, padx=12, pady=6)
         actions.pack(side="top", fill="x")
         self._button(actions, "复制选中", self.copy_selection).pack(side="left", padx=(0, 6))
@@ -203,6 +211,24 @@ class TranscriptWindow:
         self.text.configure(state="disabled")
         self._configure_tags()
         self._bind_text()
+
+    # ------------------------------------------------------------ token summary
+    def _token_button_text(self) -> str:
+        total = self._token_ledger.cumulative.total_tokens if self._token_ledger is not None else 0
+        return "Token " + format_tokens(total)
+
+    def refresh_token_usage(self) -> None:
+        if self._destroyed:
+            return
+        try:
+            self.token_button.configure(text=self._token_button_text())
+        except tk.TclError:
+            pass
+
+    def _open_token_usage(self) -> None:
+        cb = self._open_token_usage
+        if callable(cb):
+            cb()
 
     def _configure_tags(self) -> None:
         t = self.text

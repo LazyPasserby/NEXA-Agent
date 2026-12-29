@@ -28,6 +28,8 @@ from PIL import Image, ImageTk
 from config import save_config
 from history_window import TranscriptWindow
 from personas import DEFAULT_PERSONA, PERSONA_LABELS, PERSONA_ORDER, get_persona, label as persona_label, normalize_persona
+from token_usage import TokenLedger
+from token_window import TokenUsageWindow
 from transcript import TranscriptStore
 from ui_assets import (
     BASE_W, BTN_SPEAK, BTN_VOICE, BTN_WAKE, COMPACT_H, COMPACT_LABEL_CY, COMPACT_ORB_PX, COMPACT_ORB_TOP, COMPACT_W, FONT_FAMILY,
@@ -161,6 +163,7 @@ class AssistantUI:
         on_voice: Optional[Callable[[str], None]] = None,
         on_quit: Optional[Callable[[], None]] = None,
         transcript_store: Optional[TranscriptStore] = None,
+        token_ledger: Optional[TokenLedger] = None,
     ):
         try:
             ctypes.windll.shcore.SetProcessDpiAwareness(2)
@@ -183,6 +186,9 @@ class AssistantUI:
         self._history_win: Optional[TranscriptWindow] = None
         self._history_restore = False
         self._transcript_store = transcript_store or TranscriptStore(Path(__file__).resolve().parent / "data" / "transcript.json")
+        self._token_ledger = token_ledger if token_ledger is not None else TokenLedger()
+        self._token_win: Optional[TokenUsageWindow] = None
+        self._token_restore = False
 
         ui_cfg = cfg.get("ui") if isinstance(cfg.get("ui"), dict) else {}
         self.hud_scale = normalize_hud_scale(ui_cfg.get("hud_scale"))
@@ -366,6 +372,7 @@ class AssistantUI:
         self.menu.add_command(label="开始说话", command=self._menu_speak)
         self.menu.add_command(label="暂停语音唤醒", command=self._menu_wake)
         self.menu.add_command(label="打开对话记录", command=self.open_history)
+        self.menu.add_command(label="Token 用量", command=self.open_token_usage)
         self.menu.add_separator()
         for pid in PERSONA_ORDER:
             self.menu.add_radiobutton(label=PERSONA_LABELS[pid], variable=self.voice_var, value=pid, command=(lambda p=pid: self._menu_voice(p)))
@@ -611,6 +618,23 @@ class AssistantUI:
         """把一次真实发言或最终回复完整原文保存到本机；只在 UI 线程执行。"""
         self._transcript_store.add(role, text)
 
+    def record_token_usage(self, usage) -> None:
+        """把一次真实回复的 token 数记入本机账本并刷新已打开的窗口；只在 UI 线程执行。"""
+        if self._closing or usage is None:
+            return
+        if not self._token_ledger.add(usage):
+            return
+        if self._history_win is not None:
+            try:
+                self._history_win.refresh_token_usage()
+            except Exception:
+                log.exception("Could not refresh token summary in transcript window")
+        if self._token_win is not None:
+            try:
+                self._token_win.refresh()
+            except Exception:
+                log.exception("Could not refresh token usage window")
+
     def _ensure_history_window(self) -> Optional[TranscriptWindow]:
         if self._closing:
             return None
@@ -619,6 +643,8 @@ class AssistantUI:
                 self._history_win = TranscriptWindow(
                     self.root, self._transcript_store, self.cfg.get("ui") if isinstance(self.cfg.get("ui"), dict) else {},
                     on_persist=self._persist_ui,
+                    token_ledger=self._token_ledger,
+                    on_open_token_usage=self.open_token_usage,
                 )
             except Exception:
                 log.exception("Could not create transcript window")
@@ -635,12 +661,39 @@ class AssistantUI:
         if win is not None:
             win.show()
 
+    def _ensure_token_window(self) -> Optional[TokenUsageWindow]:
+        if self._closing:
+            return None
+        if self._token_win is None:
+            try:
+                self._token_win = TokenUsageWindow(
+                    self.root, self._token_ledger, self.cfg.get("ui") if isinstance(self.cfg.get("ui"), dict) else {},
+                    on_persist=self._persist_ui,
+                )
+            except Exception:
+                log.exception("Could not create token usage window")
+                return None
+        return self._token_win
+
+    def open_token_usage(self) -> None:
+        if self._closing:
+            return
+        if not self.visible:
+            self._token_restore = False
+            self.show()
+        win = self._ensure_token_window()
+        if win is not None:
+            win.show()
+
     def hide(self) -> None:
         if self._closing or not self.visible:
             return
         if self._history_win is not None and self._history_win.visible:
             self._history_restore = True
             self._history_win.hide()
+        if self._token_win is not None and self._token_win.visible:
+            self._token_restore = True
+            self._token_win.hide()
         try:
             self.root.withdraw()
             self._input.withdraw()
@@ -665,6 +718,9 @@ class AssistantUI:
         if self._history_restore and self._history_win is not None:
             self._history_restore = False
             self._history_win.show()
+        if self._token_restore and self._token_win is not None:
+            self._token_restore = False
+            self._token_win.show()
 
     def toggle_visibility(self) -> None:
         if self.visible:
@@ -748,6 +804,12 @@ class AssistantUI:
             except Exception:
                 pass
             self._history_win = None
+        if self._token_win is not None:
+            try:
+                self._token_win.destroy()
+            except Exception:
+                pass
+            self._token_win = None
         try:
             self.root.destroy()
         except Exception:
