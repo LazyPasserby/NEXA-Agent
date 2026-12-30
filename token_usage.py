@@ -11,6 +11,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping
 
+from token_pricing import estimate_cost, format_cny
+
 log = logging.getLogger("kurisu.tokens")
 
 
@@ -31,6 +33,15 @@ def _first_int(raw: Mapping[str, Any], *keys: str) -> int | None:
             value = _nonneg_int(raw.get(key))
             if value is not None:
                 return value
+    return None
+
+
+def _nonneg_float(value: Any) -> float | None:
+    """非负有限数字（估算金额）；不接受 bool / 字符串 / NaN / 无穷。"""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)) and math.isfinite(value) and value >= 0:
+        return float(value)
     return None
 
 
@@ -103,6 +114,8 @@ class TokenLedger:
         self.path = Path(path) if path is not None else None
         self.cumulative = TokenUsage()
         self.last: TokenUsage | None = None
+        self.cost_cny = 0.0
+        self.last_cost_cny: float | None = None
         self.turns = 0
         now = time.time()
         self.started_at = now
@@ -144,6 +157,16 @@ class TokenLedger:
             imported = raw.get("imported") if isinstance(raw.get("imported"), dict) else {}
             self.cumulative = cumulative
             self.last = last
+            # v1 早期文件没有金额字段：按最后更新时间所在时段估算迁移，不改动 token 数。
+            loaded_cost = _nonneg_float(raw.get("cost_cny"))
+            self.cost_cny = loaded_cost if loaded_cost is not None else estimate_cost(cumulative, updated_at)
+            loaded_last_cost = _nonneg_float(raw.get("last_cost_cny"))
+            if last is None:
+                self.last_cost_cny = None
+            elif loaded_last_cost is not None:
+                self.last_cost_cny = loaded_last_cost
+            else:
+                self.last_cost_cny = estimate_cost(last, updated_at)
             self.turns = turns
             self.started_at = float(started_at)
             self.updated_at = float(updated_at)
@@ -156,6 +179,8 @@ class TokenLedger:
             self.load_error = str(exc)
             self.cumulative = TokenUsage()
             self.last = None
+            self.cost_cny = 0.0
+            self.last_cost_cny = None
             self.turns = 0
             self.imported = {"sessions": 0, "messages": 0, "at": None}
             log.warning("Could not read token ledger: %s", exc)
@@ -168,12 +193,16 @@ class TokenLedger:
         self.last = usage
         self.turns += 1
         now = time.time() if at is None else float(at)
+        cost = estimate_cost(usage, now)
+        self.cost_cny += cost
+        self.last_cost_cny = cost
         self.updated_at = max(self.updated_at, now, self.started_at)
         self.save()
         return True
 
     def import_baseline(self, usage: TokenUsage | None, sessions: int = 0, messages: int = 0,
-                        at: float | None = None, started_at: float | None = None) -> bool:
+                        at: float | None = None, started_at: float | None = None,
+                        cost_cny: float | None = None) -> bool:
         """一次性导入升级前的历史总量；只加累计，不算作最近一次或新的回复次数。"""
         if self.imported.get("at") is not None:
             return False
@@ -181,6 +210,8 @@ class TokenLedger:
             return False
         now = time.time() if at is None else float(at)
         self.cumulative = self.cumulative + usage
+        cost = _nonneg_float(cost_cny)
+        self.cost_cny += cost if cost is not None else estimate_cost(usage, now)
         self.imported = {
             "sessions": max(0, int(sessions)),
             "messages": max(0, int(messages)),
@@ -211,6 +242,8 @@ class TokenLedger:
                 "turns": self.turns,
                 "cumulative": self.cumulative.as_dict(),
                 "last": self.last.as_dict() if self.last is not None else None,
+                "cost_cny": self.cost_cny,
+                "last_cost_cny": self.last_cost_cny,
                 "imported": self.imported,
             }
             with open(tmp, "w", encoding="utf-8", newline="\n") as fh:
@@ -233,16 +266,21 @@ class TokenLedger:
         if self.last is not None:
             lines.append("最近一次：{} tokens".format(format_tokens(self.last.total_tokens)))
             lines.append("  " + self.last.breakdown())
+            lines.append("折合人民币（估算）：{}".format(
+                format_cny(self.last_cost_cny) if self.last_cost_cny is not None else "—"))
         else:
             lines.append("最近一次：尚无新的用量记录")
         lines.append("累计：{} tokens".format(format_tokens(self.cumulative.total_tokens)))
         lines.append("  " + self.cumulative.breakdown())
+        lines.append("折合人民币（估算）：{}".format(format_cny(self.cost_cny)))
         if self.imported.get("messages"):
             lines.append("含历史 DSH 会话 {} 个 / {} 条模型回复".format(
                 self.imported.get("sessions", 0), self.imported.get("messages", 0)))
         lines.append("升级后已统计 {} 次新回复".format(self.turns))
         lines.append("统计起点：{}".format(time.strftime("%Y-%m-%d %H:%M", time.localtime(self.started_at))))
-        lines.append("说明：包含缓存读取；不是人民币金额。中途取消/没有收到用量回报的调用可能未计入。")
+        lines.append("说明：包含缓存读取；只显示 DSH 回报的用量。人民币按 DeepSeek-V4.1-Flash "
+                     "官方峰谷价估算（按记入时价格，实际以账单为准）。"
+                     "中途取消/没有收到用量回报的调用可能未计入。")
         return "\n".join(lines) + "\n"
 
 

@@ -11,6 +11,7 @@ import threading
 import time
 import tkinter as tk
 import unittest
+from datetime import datetime
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -27,6 +28,8 @@ from history_window import MIN_W as TRANSCRIPT_MIN_W
 from history_window import TranscriptWindow
 from llm import LLMOutcome
 from main import Controller
+from token_pricing import (BEIJING, PRICES_CNY_PER_MILLION, estimate_cost,
+                           format_cny, is_peak_beijing)
 from token_usage import TokenLedger, TokenUsage, format_tokens
 from token_window import (DEFAULT_HINT, MIN_H, MIN_W, NOTE_TEXT, PARTS,
                           TokenUsageWindow)
@@ -43,6 +46,62 @@ BASELINE = TokenUsage(
     cache_write_tokens=0,
     total_tokens=23206639,
 )
+
+
+def beijing_at(day, hour, minute=0):
+    """2026-12-30 是周三；返回该北京时间对应的 Unix 秒。"""
+    return datetime(2026, 12, day, hour, minute, tzinfo=BEIJING).timestamp()
+
+
+OFF_PEAK = beijing_at(30, 13)   # 工作日午间低谷
+PEAK = beijing_at(30, 10)       # 工作日上午高峰
+
+
+class TokenPricingTests(unittest.TestCase):
+    def test_price_table_is_the_official_cny_rate_per_million(self):
+        self.assertEqual(PRICES_CNY_PER_MILLION, {
+            "off_peak": {"cache_read": 0.02, "cache_miss": 1.0, "output": 4.0},
+            "peak": {"cache_read": 0.04, "cache_miss": 2.0, "output": 8.0},
+        })
+
+    def test_peak_hours_are_workday_morning_and_afternoon_in_beijing(self):
+        for hour, minute, expected in (
+            (8, 59, False), (9, 0, True), (11, 59, True), (12, 0, False),
+            (13, 59, False), (14, 0, True), (17, 59, True), (18, 0, False),
+        ):
+            with self.subTest(hour=hour, minute=minute):
+                self.assertEqual(is_peak_beijing(beijing_at(30, hour, minute)), expected)
+        self.assertFalse(is_peak_beijing(beijing_at(26, 10)))  # 周六
+        self.assertFalse(is_peak_beijing(beijing_at(28, 20)))  # 工作日晚上
+
+    def test_weekends_and_chinese_holidays_are_off_peak_all_day(self):
+        self.assertFalse(is_peak_beijing(beijing_at(26, 10)))
+        self.assertFalse(is_peak_beijing(beijing_at(27, 15)))
+        self.assertFalse(is_peak_beijing(datetime(2026, 10, 1, 10, tzinfo=BEIJING).timestamp()))
+        self.assertFalse(is_peak_beijing(datetime(2027, 1, 1, 15, tzinfo=BEIJING).timestamp()))
+        self.assertTrue(is_peak_beijing(beijing_at(29, 10)))
+        self.assertFalse(is_peak_beijing(float("nan")))
+
+    def test_estimate_cost_uses_all_four_components_and_peak_doubles_it(self):
+        usage = TokenUsage(1_000_000, 100_000, 10_000_000, 500_000, 11_600_000)
+        self.assertAlmostEqual(estimate_cost(usage, OFF_PEAK), 2.1, places=9)
+        self.assertAlmostEqual(estimate_cost(usage, PEAK), 4.2, places=9)
+        self.assertAlmostEqual(estimate_cost(usage, beijing_at(26, 10)), 2.1, places=9)
+        self.assertEqual(estimate_cost(TokenUsage(), OFF_PEAK), 0.0)
+        self.assertEqual(estimate_cost(None, OFF_PEAK), 0.0)
+        self.assertEqual(estimate_cost(usage, float("nan")), estimate_cost(usage, OFF_PEAK))
+
+    def test_estimate_cost_of_the_imported_baseline(self):
+        self.assertAlmostEqual(estimate_cost(BASELINE, OFF_PEAK), 1.19415016, places=9)
+        self.assertAlmostEqual(estimate_cost(BASELINE, PEAK), 2.38830032, places=9)
+
+    def test_format_cny_rounds_to_four_places_and_is_safe(self):
+        self.assertEqual(format_cny(0), "¥0.0000")
+        self.assertEqual(format_cny(0.00611572), "¥0.0061")
+        self.assertEqual(format_cny(1.2384822), "¥1.2385")
+        self.assertEqual(format_cny(1234.5), "¥1,234.5000")
+        for value in (None, -1, float("nan"), float("inf"), "oops"):
+            self.assertEqual(format_cny(value), "¥0.0000")
 
 
 class UsageBrain:
@@ -165,6 +224,10 @@ class TokenLedgerTests(unittest.TestCase):
         self.assertEqual(payload["cumulative"], first.as_dict())
         self.assertEqual(payload["last"], first.as_dict())
         self.assertEqual(payload["imported"], {"sessions": 0, "messages": 0, "at": None})
+        self.assertGreater(ledger.cost_cny, 0.0)
+        self.assertGreater(ledger.last_cost_cny, 0.0)
+        self.assertEqual(payload["cost_cny"], ledger.cost_cny)
+        self.assertEqual(payload["last_cost_cny"], ledger.last_cost_cny)
         self.assertIsInstance(ledger.updated_at, float)
 
         self.assertTrue(ledger.add(second, at=base_time + 5))
@@ -179,6 +242,26 @@ class TokenLedgerTests(unittest.TestCase):
         self.assertEqual(reloaded.started_at, ledger.started_at)
         self.assertEqual(reloaded.updated_at, ledger.updated_at)
         self.assertEqual(reloaded.imported, {"sessions": 0, "messages": 0, "at": None})
+        self.assertAlmostEqual(reloaded.cost_cny, ledger.cost_cny, places=12)
+        self.assertAlmostEqual(reloaded.last_cost_cny, ledger.last_cost_cny, places=12)
+
+    def test_add_accrues_cost_using_the_rate_at_each_record_time(self):
+        ledger = TokenLedger(self.path)
+        usage = TokenUsage(1_000_000, 100_000, 10_000_000, 500_000, 11_600_000)
+        self.assertTrue(ledger.add(usage, at=OFF_PEAK))
+        self.assertAlmostEqual(ledger.cost_cny, 2.1, places=9)
+        self.assertAlmostEqual(ledger.last_cost_cny, 2.1, places=9)
+        self.assertTrue(ledger.add(usage, at=PEAK))
+        self.assertAlmostEqual(ledger.cost_cny, 6.3, places=9)
+        self.assertAlmostEqual(ledger.last_cost_cny, 4.2, places=9)
+        self.assertEqual(ledger.cumulative, usage + usage)
+
+        payload = json.loads(self.path.read_text(encoding="utf-8"))
+        self.assertAlmostEqual(payload["cost_cny"], 6.3, places=9)
+        self.assertAlmostEqual(payload["last_cost_cny"], 4.2, places=9)
+        reloaded = TokenLedger(self.path)
+        self.assertAlmostEqual(reloaded.cost_cny, 6.3, places=9)
+        self.assertAlmostEqual(reloaded.last_cost_cny, 4.2, places=9)
 
     def test_add_ignores_none_zero_and_non_usage(self):
         ledger = TokenLedger(self.path)
@@ -187,9 +270,12 @@ class TokenLedgerTests(unittest.TestCase):
                 self.assertFalse(ledger.add(value))
         self.assertEqual(ledger.turns, 0)
         self.assertIsNone(ledger.last)
+        self.assertEqual(ledger.cost_cny, 0.0)
+        self.assertIsNone(ledger.last_cost_cny)
         self.assertFalse(self.path.exists())
         self.assertTrue(ledger.add(TokenUsage(cache_read_tokens=1, total_tokens=1)))
         self.assertEqual(ledger.turns, 1)
+        self.assertGreater(ledger.cost_cny, 0.0)
 
     def test_import_baseline_adds_only_cumulative_and_happens_once(self):
         ledger = TokenLedger(self.path)
@@ -217,6 +303,64 @@ class TokenLedgerTests(unittest.TestCase):
         self.assertEqual(reloaded.turns, 1)
         self.assertFalse(reloaded.import_baseline(BASELINE, sessions=5, messages=236))
         self.assertEqual(reloaded.cumulative, BASELINE + fresh)
+
+    def test_import_baseline_estimates_the_historical_cost_only_once(self):
+        ledger = TokenLedger(self.path)
+        self.assertTrue(ledger.import_baseline(BASELINE, sessions=5, messages=236, at=OFF_PEAK))
+        self.assertAlmostEqual(ledger.cost_cny, 1.19415016, places=9)
+        self.assertIsNone(ledger.last_cost_cny)
+        self.assertFalse(ledger.import_baseline(BASELINE, sessions=5, messages=236, at=PEAK))
+        self.assertAlmostEqual(ledger.cost_cny, 1.19415016, places=9)
+        reloaded = TokenLedger(self.path)
+        self.assertAlmostEqual(reloaded.cost_cny, 1.19415016, places=9)
+        self.assertIsNone(reloaded.last_cost_cny)
+
+    def test_import_baseline_can_use_a_supplied_historical_cost(self):
+        ledger = TokenLedger(self.path)
+        self.assertTrue(ledger.import_baseline(BASELINE, sessions=5, messages=236,
+                                               at=PEAK, cost_cny=1.25))
+        self.assertEqual(ledger.cost_cny, 1.25)
+        self.assertIsNone(ledger.last_cost_cny)
+        self.assertEqual(TokenLedger(self.path).cost_cny, 1.25)
+        # 无效的显式金额（负数/字符串）退回按 token 和时段估算。
+        for bad in (-1.0, "1.25", True, float("nan")):
+            with self.subTest(cost=bad):
+                other = TokenLedger()
+                self.assertTrue(other.import_baseline(BASELINE, at=OFF_PEAK, cost_cny=bad))
+                self.assertAlmostEqual(other.cost_cny, 1.19415016, places=9)
+
+    def test_old_v1_ledger_without_cost_fields_is_migrated_from_updated_at(self):
+        usage = TokenUsage(1000, 200, 50000, 300, 51500)
+        payload = {
+            "version": 1, "started_at": OFF_PEAK - 3600, "updated_at": OFF_PEAK,
+            "turns": 1, "cumulative": usage.as_dict(), "last": usage.as_dict(),
+            "imported": {"sessions": 0, "messages": 0, "at": None},
+        }
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.path.write_text(json.dumps(payload), encoding="utf-8")
+        ledger = TokenLedger(self.path)
+        self.assertIsNone(ledger.load_error)
+        self.assertEqual(ledger.cumulative, usage)
+        self.assertEqual(ledger.last, usage)
+        self.assertAlmostEqual(ledger.cost_cny, 0.0031, places=9)
+        self.assertAlmostEqual(ledger.last_cost_cny, 0.0031, places=9)
+        # 迁移不改 token；下一条按高峰价累加，写盘后金额保持不变。
+        self.assertTrue(ledger.add(TokenUsage(1_000_000, 0, 0, 0, 1_000_000), at=PEAK))
+        self.assertAlmostEqual(ledger.cost_cny, 2.0031, places=9)
+        reloaded = TokenLedger(self.path)
+        self.assertAlmostEqual(reloaded.cost_cny, 2.0031, places=9)
+        self.assertEqual(reloaded.last_cost_cny, 2.0)
+
+        # 损坏的金额字段按缺失处理，不影响 token，也不崩溃。
+        for bad in (-3, "oops", True, float("inf")):
+            with self.subTest(cost=bad):
+                path = self.dir / ("bad-cost-%s.json" % abs(hash(str(bad))))
+                broken = dict(payload, cost_cny=bad, last_cost_cny=bad)
+                path.write_text(json.dumps(broken), encoding="utf-8")
+                migrated = TokenLedger(path)
+                self.assertIsNone(migrated.load_error)
+                self.assertAlmostEqual(migrated.cost_cny, 0.0031, places=9)
+                self.assertAlmostEqual(migrated.last_cost_cny, 0.0031, places=9)
 
     def test_import_baseline_rejects_invalid_usage_without_marking(self):
         ledger = TokenLedger(self.path)
@@ -252,13 +396,16 @@ class TokenLedgerTests(unittest.TestCase):
         self.assertIn("累计：0 tokens", empty)
         self.assertIn("升级后已统计 0 次新回复", empty)
         self.assertIn("包含缓存读取", empty)
-        self.assertIn("不是人民币金额", empty)
-        self.assertNotIn("¥", empty)
-        self.assertNotIn("￥", empty)
+        self.assertIn("折合人民币（估算）：¥0.0000", empty)
+        self.assertNotIn("不是人民币金额", empty)
+        self.assertNotIn("不估算价格", empty)
+        self.assertIn("官方峰谷价估算", empty)
+        self.assertIn("实际以账单为准", empty)
+        self.assertEqual(empty.count("折合人民币（估算）："), 1)
 
-        ledger.import_baseline(BASELINE, sessions=5, messages=236)
+        ledger.import_baseline(BASELINE, sessions=5, messages=236, at=OFF_PEAK)
         fresh = TokenUsage(1234, 56, 7890, 1, 9181)
-        ledger.add(fresh)
+        ledger.add(fresh, at=OFF_PEAK)
         text = ledger.summary_text()
         self.assertIn("最近一次：9,181 tokens", text)
         self.assertIn("  " + fresh.breakdown(), text)
@@ -268,6 +415,10 @@ class TokenLedgerTests(unittest.TestCase):
         self.assertIn("升级后已统计 1 次新回复", text)
         self.assertIn("统计起点：", text)
         self.assertIn("中途取消/没有收到用量回报的调用可能未计入", text)
+        self.assertIn("折合人民币（估算）：¥0.0016", text)
+        self.assertIn("折合人民币（估算）：¥1.1958", text)
+        self.assertEqual(text.count("折合人民币（估算）："), 2)
+        self.assertNotIn("不是人民币金额", text)
         self.assertTrue(text.endswith(chr(10)))
 
     def test_unreadable_or_unsupported_files_do_not_crash(self):
@@ -771,17 +922,19 @@ class TokenTkTests(unittest.TestCase):
         self.assertEqual(win._vars["last_output"].get(), "—")
         self.assertEqual(win._vars["last_cache_read"].get(), "—")
         self.assertEqual(win._vars["last_cache_write"].get(), "—")
+        self.assertEqual(win._vars["last_cost"].get(), "—")
         self.assertEqual(win._vars["cum_total"].get(), "0")
         self.assertEqual(win._vars["cum_input"].get(), "0")
+        self.assertEqual(win._vars["cum_cost"].get(), "≈ ¥0.0000")
         self.assertEqual(win._imported_var.get(), "")
         self.assertEqual(win._turns_var.get(), "已统计 0 次新回复")
         self.assertEqual(win._error_var.get(), "")
         self.assertEqual(win.status_var.get(), DEFAULT_HINT)
         self.assertTrue(win._started_var.get().startswith("统计起点："))
 
-        self.ledger.import_baseline(BASELINE, sessions=5, messages=236)
+        self.ledger.import_baseline(BASELINE, sessions=5, messages=236, at=OFF_PEAK)
         fresh = TokenUsage(1000, 200, 50000, 300, 51500)
-        self.ledger.add(fresh)
+        self.ledger.add(fresh, at=OFF_PEAK)
         win.refresh()
         self.assertEqual(win._vars["last_total"].get(), "51,500")
         self.assertEqual(win._vars["last_input"].get(), "1,000")
@@ -793,15 +946,19 @@ class TokenTkTests(unittest.TestCase):
         self.assertEqual(win._vars["cum_output"].get(), "137,297")
         self.assertEqual(win._vars["cum_cache_read"].get(), "22,931,408")
         self.assertEqual(win._vars["cum_cache_write"].get(), "300")
+        self.assertEqual(win._vars["last_cost"].get(), "≈ ¥0.0031")
+        self.assertEqual(win._vars["cum_cost"].get(), "≈ ¥1.1973")
         self.assertEqual(win._imported_var.get(), "含历史 DSH 会话 5 个 / 236 条模型回复")
         self.assertEqual(win._turns_var.get(), "升级后已统计 1 次新回复")
         self.assertEqual(win._error_var.get(), "")
 
-        self.ledger.add(TokenUsage(1, 1, 1, 1, 4))
+        self.ledger.add(TokenUsage(1, 1, 1, 1, 4), at=OFF_PEAK)
         win.refresh()
         self.assertEqual(win._vars["last_total"].get(), "4")
         self.assertEqual(win._vars["cum_total"].get(), "23,258,143")
         self.assertEqual(win._turns_var.get(), "升级后已统计 2 次新回复")
+        self.assertEqual(win._vars["last_cost"].get(), "≈ ¥0.0000")
+        self.assertEqual(win._vars["cum_cost"].get(), "≈ ¥1.1973")
 
     def test_window_cards_have_all_four_components_and_note(self):
         win = self.token_window()
@@ -811,14 +968,19 @@ class TokenTkTests(unittest.TestCase):
                 self.assertIn(label, texts)
         self.assertIn("最近一次模型回复", texts)
         self.assertIn("累计（本机统计）", texts)
+        self.assertEqual(texts.count("折合人民币（估算）"), 2)
         for name in ("刷新", "复制用量", "关闭", "置顶"):
             self.assertIn(name, texts)
         self.assertIn(NOTE_TEXT, texts)
-        self.assertIn("不是人民币金额", NOTE_TEXT)
-        self.assertIn("不估算价格", NOTE_TEXT)
-        self.assertIn("中途取消", NOTE_TEXT)
-        self.assertIn("缓存读取", NOTE_TEXT)
-        self.assertIn("不折算人民币", DEFAULT_HINT)
+        for phrase in ("DeepSeek-V4.1-Flash", "官方峰谷价估算", "¥0.02", "¥1", "¥4",
+                       "高峰", "缓存写入", "中途取消", "实际以账单为准", "包含缓存读取"):
+            with self.subTest(phrase=phrase):
+                self.assertIn(phrase, NOTE_TEXT)
+        self.assertNotIn("不是人民币金额", NOTE_TEXT)
+        self.assertNotIn("不估算价格", NOTE_TEXT)
+        self.assertIn("人民币为估算", DEFAULT_HINT)
+        self.assertIn("实际以账单为准", DEFAULT_HINT)
+        self.assertNotIn("不折算人民币", DEFAULT_HINT)
 
     def test_window_reports_load_and_save_errors(self):
         self.ledger.load_error = "bad file"
@@ -836,7 +998,7 @@ class TokenTkTests(unittest.TestCase):
 
     def test_copy_usage_puts_summary_on_clipboard_and_flashes_status(self):
         win = self.token_window()
-        self.ledger.add(TokenUsage(10, 20, 30, 40, 100))
+        self.ledger.add(TokenUsage(10, 20, 30, 40, 100), at=OFF_PEAK)
         win.refresh()
         win.show()
         self.root.update()
@@ -845,7 +1007,12 @@ class TokenTkTests(unittest.TestCase):
         self.assertIn("累计：100 tokens", clip)
         self.assertIn("未缓存输入 10 · 输出 20 · 缓存读取 30 · 缓存写入 40", clip)
         self.assertIn("最近一次：100 tokens", clip)
-        self.assertIn("不是人民币金额", clip)
+        self.assertIn("折合人民币（估算）：¥0.0001", clip)
+        self.assertEqual(clip.count("折合人民币（估算）："), 2)
+        self.assertIn("官方峰谷价估算", clip)
+        self.assertIn("实际以账单为准", clip)
+        self.assertNotIn("不是人民币金额", clip)
+        self.assertEqual(win._vars["cum_cost"].get(), "≈ ¥0.0001")
         self.assertEqual(win.status_var.get(), "已复制用量")
         win._reset_status()
         self.assertEqual(win.status_var.get(), DEFAULT_HINT)
@@ -897,7 +1064,7 @@ class TokenTkTests(unittest.TestCase):
         win = self.token_window({"token_x": 100, "token_y": 80}, on_persist=lambda **kw: persisted.append(kw))
         win.show()
         self.root.update()
-        win.win.geometry("640x700+120+90")
+        win.win.geometry("640x1000+120+90")
         self.root.update()
         time.sleep(0.6)
         self.root.update()
@@ -906,36 +1073,47 @@ class TokenTkTests(unittest.TestCase):
         last = saved[-1]
         self.assertEqual(set(last), {"token_x", "token_y", "token_w", "token_h"})
         self.assertEqual(last["token_w"], 640)
-        self.assertEqual(last["token_h"], 700)
+        self.assertEqual(last["token_h"], 1000)
 
     def test_initial_geometry_comes_from_saved_config(self):
-        win = self.token_window({"token_x": 111, "token_y": 93, "token_w": 620, "token_h": 710})
+        win = self.token_window({"token_x": 111, "token_y": 93, "token_w": 640, "token_h": 960})
         win.show()
         self.root.update()
-        self.assertEqual(win.win.winfo_width(), 620)
-        self.assertEqual(win.win.winfo_height(), 710)
+        self.assertEqual(win.win.winfo_width(), 640)
+        self.assertEqual(win.win.winfo_height(), 960)
         saved = []
         win._persist = lambda **kw: saved.append(kw)
         win.hide()
         saved_geom = [item for item in saved if "token_w" in item]
         self.assertTrue(saved_geom)
-        self.assertEqual(saved_geom[-1]["token_w"], 620)
-        self.assertEqual(saved_geom[-1]["token_h"], 710)
+        self.assertEqual(saved_geom[-1]["token_w"], 640)
+        self.assertEqual(saved_geom[-1]["token_h"], 960)
 
-    def test_minimum_size_fits_every_visible_widget_even_with_warnings(self):
+    def test_narrow_window_auto_expands_to_fit_every_widget_even_with_warnings(self):
         self.ledger.import_baseline(BASELINE, sessions=5, messages=236)
         self.ledger.add(TokenUsage(188134, 137097, 22881408, 123, 23206639))
         self.ledger.load_error = "unreadable"
         win = self.token_window()
         win.show()
         self.root.update()
+        wide_wrap = int(win._note_label.cget("wraplength"))
+        self.assertGreaterEqual(win.win.winfo_height(), win.win.winfo_reqheight())
+        self.assertGreaterEqual(win.win.winfo_height(), MIN_H)
+        # 直接缩回旧版的最小尺寸：说明文字变窄换行，窗口应自己长高，而不是裁掉底部。
         win.win.geometry("%dx%d+120+100" % (MIN_W, MIN_H))
-        self.root.update()
-        self.assertGreaterEqual(MIN_W, win.win.winfo_reqwidth(), "minimum width is smaller than needed")
-        self.assertGreaterEqual(MIN_H, win.win.winfo_reqheight(), "minimum height is smaller than needed")
+        for _ in range(3):
+            self.root.update()
         self.assertEqual(win.win.winfo_width(), MIN_W)
-        self.assertEqual(win.win.winfo_height(), MIN_H)
-        self.assertEqual(win.win.minsize(), (MIN_W, MIN_H))
+        self.assertGreater(win.win.winfo_height(), MIN_H, "window did not grow to fit wrapped text")
+        self.assertGreaterEqual(win.win.winfo_width(), win.win.winfo_reqwidth())
+        self.assertGreaterEqual(win.win.winfo_height(), win.win.winfo_reqheight())
+        min_width, min_height = win.win.minsize()
+        self.assertEqual(min_width, MIN_W)
+        self.assertGreaterEqual(min_height, win.win.winfo_reqheight())
+        narrow_wrap = int(win._note_label.cget("wraplength"))
+        self.assertLess(narrow_wrap, wide_wrap)
+        self.assertEqual(int(win._status_label.cget("wraplength")), narrow_wrap)
+        self.assertGreaterEqual(win.win.winfo_height(), min_height)
         checked = 0
         for widget in [win.win] + self.all_widgets(win.win):
             if not widget.winfo_ismapped():
@@ -949,14 +1127,20 @@ class TokenTkTests(unittest.TestCase):
             self.assertGreaterEqual(widget.winfo_height() + 1, widget.winfo_reqheight(), label + " is squeezed vertically")
             checked += 1
         self.assertGreater(checked, 20)
+        # 底部说明完整显示在页脚上方，两者不重叠。
+        top = win.win.winfo_rooty()
+        note_bottom = win._note_label.winfo_rooty() - top + win._note_label.winfo_height()
+        footer_top = win._footer.winfo_rooty() - top
+        self.assertLessEqual(note_bottom, footer_top + 1)
+        self.assertGreaterEqual(win._status_label.winfo_height() + 1, win._status_label.winfo_reqheight())
         values = list(win._vars.values())
         self.assertEqual(win._vars["cum_total"].get(), "46,413,278")
         self.assertEqual(win._vars["last_total"].get(), "23,206,639")
         self.assertIn("读不出来", win._error_var.get())
-        self.assertEqual(len(values), 10)
+        self.assertEqual(len(values), 12)
         self.assertEqual(set(win._vars), {
-            "last_total", "last_input", "last_output", "last_cache_read", "last_cache_write",
-            "cum_total", "cum_input", "cum_output", "cum_cache_read", "cum_cache_write",
+            "last_total", "last_cost", "last_input", "last_output", "last_cache_read", "last_cache_write",
+            "cum_total", "cum_cost", "cum_input", "cum_output", "cum_cache_read", "cum_cache_write",
         })
 
 
