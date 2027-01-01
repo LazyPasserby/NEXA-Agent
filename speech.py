@@ -403,6 +403,11 @@ class Speaker:
         self.ffmpeg = self._find_ffmpeg()
         self._synth_lock = threading.Lock()
         self._speaking = False
+        # A user can interrupt playback while speak() is waiting on audio.  Each
+        # utterance owns its own event so a late click cannot cancel the next one.
+        self._speak_state_lock = threading.Lock()
+        self._stop_event: threading.Event | None = None
+        self.was_interrupted = False
         self.last_engine: str | None = None
         self.last_error: str | None = None
 
@@ -749,7 +754,11 @@ class Speaker:
         except OSError:
             pass
 
-    def _sapi_speak(self, text: str) -> None:
+    def _sapi_speak(self, text: str, stop_event: threading.Event | None = None) -> bool:
+        """Speak through Windows SAPI asynchronously so stop() can silence it.
+
+        Returns True when the utterance finished, False when it was interrupted.
+        """
         import pythoncom
         import win32com.client
         pythoncom.CoInitialize()
@@ -768,16 +777,48 @@ class Speaker:
                     voice.Voice = chosen
             except Exception:
                 pass
-            voice.Speak(text, 0)
+            # SVSFlagsAsync: return immediately, then poll so a stop request is
+            # noticed while SAPI is still speaking.  SVSFPurgeBeforeSpeak (3)
+            # flushes the current utterance.
+            voice.Speak(text, 1)
+            while True:
+                if stop_event is not None and stop_event.is_set():
+                    voice.Speak("", 3)
+                    try:
+                        voice.WaitUntilDone(500)
+                    except Exception:
+                        pass
+                    return False
+                if voice.WaitUntilDone(50):
+                    break
             self.last_engine = "sapi"
+            return True
         finally:
             pythoncom.CoUninitialize()
+
+    def stop(self) -> bool:
+        """Ask the current speech to stop now without waiting for it to end.
+
+        Safe to call from the UI thread while speak() runs in the controller
+        thread.  Returns True when there was an active utterance to interrupt.
+        """
+        with self._speak_state_lock:
+            event = self._stop_event
+            if event is None or not self._speaking:
+                return False
+            self.was_interrupted = True
+            event.set()
+            return True
 
     def speak(self, text: str) -> bool:
         text = self._clean_for_speech(text)
         if not text:
             return False
-        self._speaking = True
+        stop_event = threading.Event()
+        with self._speak_state_lock:
+            self._stop_event = stop_event
+            self.was_interrupted = False
+            self._speaking = True
         if self.on_speaking:
             try:
                 self.on_speaking(True)
@@ -788,6 +829,9 @@ class Speaker:
             with self.volume_guard:
                 try:
                     wav_path = self.synthesize(text)
+                    if stop_event.is_set():
+                        self.was_interrupted = True
+                        return False
                     with wave.open(str(wav_path), "rb") as wf:
                         sr = wf.getframerate()
                         channels = wf.getnchannels()
@@ -796,22 +840,60 @@ class Speaker:
                     if channels > 1:
                         data = data.reshape(-1, channels).mean(axis=1)
                     sd.play(data, sr, device=self.output_device, blocking=False)
-                    sd.wait()
-                    ok = True
-                except SapiFallback as fallback:
-                    self._sapi_speak(fallback.text)
-                    ok = True
-                except Exception as exc:
-                    self.last_error = f"{type(exc).__name__}: {exc}"
-                    log.error("TTS playback failed: %s", self.last_error)
-                    if self.fallback_sapi:
+                    # Poll instead of sd.wait(): stream.abort() is owned by this
+                    # same thread, and a stop click unblocks the wait in ~20 ms.
+                    stream = sd.get_stream()
+                    try:
+                        while True:
+                            if stop_event.is_set():
+                                try:
+                                    stream.abort(ignore_errors=True)
+                                except Exception:
+                                    pass
+                                self.was_interrupted = True
+                                ok = False
+                                break
+                            try:
+                                active = bool(stream.active)
+                            except Exception:
+                                active = False
+                            if not active:
+                                ok = True
+                                break
+                            stop_event.wait(0.02)
+                    finally:
                         try:
-                            self._sapi_speak(text)
-                            ok = True
-                        except Exception as exc2:
-                            log.error("SAPI fallback also failed: %s", type(exc2).__name__)
+                            stream.close(ignore_errors=True)
+                        except Exception:
+                            pass
+                except SapiFallback as fallback:
+                    if stop_event.is_set():
+                        self.was_interrupted = True
+                        ok = False
+                    else:
+                        ok = self._sapi_speak(fallback.text, stop_event)
+                        if not ok:
+                            self.was_interrupted = True
+                except Exception as exc:
+                    if stop_event.is_set():
+                        # Interrupted: do not log a playback failure or start SAPI.
+                        self.was_interrupted = True
+                        ok = False
+                    else:
+                        self.last_error = f"{type(exc).__name__}: {exc}"
+                        log.error("TTS playback failed: %s", self.last_error)
+                        if self.fallback_sapi:
+                            try:
+                                ok = self._sapi_speak(text, stop_event)
+                                if not ok:
+                                    self.was_interrupted = True
+                            except Exception as exc2:
+                                log.error("SAPI fallback also failed: %s", type(exc2).__name__)
         finally:
-            self._speaking = False
+            with self._speak_state_lock:
+                if self._stop_event is stop_event:
+                    self._stop_event = None
+                self._speaking = False
             if self.on_speaking:
                 try:
                     self.on_speaking(False)
@@ -839,6 +921,10 @@ class Speaker:
                 log.warning("RVC voice worker warmup failed, will retry on first use: %s", self.last_error)
 
     def close(self) -> None:
+        try:
+            self.stop()
+        except Exception:
+            pass
         self._close_converters()
 
 

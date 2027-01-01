@@ -95,15 +95,47 @@ class ZoneLayoutTests(unittest.TestCase):
         for zone in ("history", "token", "compact", "hide", "type"):
             self.assertTrue(ui._actionable(zone), zone)
 
-    def test_speak_not_actionable_while_speaking_or_confirm(self):
+    def test_speak_actionable_while_speaking_but_not_in_confirm(self):
         ui = self._ui()
-        for st in ("speaking", "confirm"):
-            ui._state = st
-            self.assertFalse(ui._actionable("speak"))
-            self.assertFalse(ui._actionable("orb"))
+        ui._state = "confirm"
+        self.assertFalse(ui._actionable("speak"))
+        self.assertFalse(ui._actionable("orb"))
         for st in ("standby", "listening", "thinking", "paused", "error"):
             ui._state = st
             self.assertTrue(ui._actionable("speak"))
+        # While the answer is being read aloud the main button is a live “停止说话”.
+        ui._state = "speaking"
+        self.assertTrue(ui._actionable("speak"))
+        self.assertTrue(ui._actionable("orb"))
+
+    def test_speak_button_label_shows_stop_while_speaking(self):
+        self.assertEqual(AssistantUI._speak_label("speaking"), "停止说话")
+        self.assertEqual(AssistantUI._speak_label("listening"), "停止聆听")
+        self.assertEqual(AssistantUI._speak_label("thinking"), "停止任务")
+        self.assertEqual(AssistantUI._speak_label("confirm"), "请稍等")
+        self.assertEqual(AssistantUI._speak_label("standby"), "开始说话")
+
+    def test_trigger_speak_emits_stop_speaking_only_while_speaking(self):
+        ui = self._ui()
+        sent = []
+        ui.on_speak = sent.append
+        ui._state = "speaking"
+        ui._trigger_speak()
+        self.assertEqual(sent, ["stop_speaking"])
+        ui._state = "confirm"
+        ui._trigger_speak()
+        self.assertEqual(sent, ["stop_speaking"])  # inert while waiting for yes/no
+        ui._state = "listening"
+        ui._trigger_speak()
+        self.assertEqual(sent, ["stop_speaking", "cancel"])
+        ui._state = "standby"
+        ui._trigger_speak()
+        self.assertEqual(sent[-1], "button")
+        # In compact (orb) mode the same act triggers the same stop command.
+        ui.compact = True
+        ui._state = "speaking"
+        ui._compact_activate()
+        self.assertEqual(sent[-1], "stop_speaking")
 
 
 class TokenSummaryTests(unittest.TestCase):

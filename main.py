@@ -333,6 +333,9 @@ class Controller:
                 log.info("Voice preview persona=%s engine=%s ok=%s", canonical, getattr(self.speaker, "last_engine", None), ok_speak)
                 if ok_speak:
                     self._ui("set_reply", self._line("voice_ready", f"已切换为{detail}。之后我都会用这个声音回答你。"))
+                elif getattr(self.speaker, "was_interrupted", False):
+                    # The user stopped the preview on purpose: the switch itself succeeded.
+                    self._ui("set_reply", self._line("voice_ready", f"已切换为{detail}。之后我都会用这个声音回答你。"))
                 else:
                     self._ui("set_reply", self._line("voice_play_failed", f"已切换为{detail}，但试听没有播出来。可稍后再叫我一次。"))
         finally:
@@ -580,8 +583,28 @@ class Controller:
         """Hotkey/button entry point: start listening, or stop a running task."""
         if self.working:
             self.cancel_current()
-        elif not self.busy:
+        elif self.busy:
+            # While an answer (or a system notice / voice preview) is being read
+            # aloud the same button/global shortcut means “stop speaking”.
+            self.stop_speaking()
+        else:
             self.submit("button")
+
+    def stop_speaking(self) -> bool:
+        """Interrupt the current spoken utterance only (UI thread / hotkey thread).
+
+        The reply text, its transcript entry and any pending confirmation stay
+        untouched; the controller's own speak() call then returns and performs
+        its usual post-reply bookkeeping.  Old speakers without stop() are ignored.
+        """
+        stop = getattr(self.speaker, "stop", None)
+        if not callable(stop):
+            return False
+        try:
+            return bool(stop())
+        except Exception:
+            log.warning("Could not stop speech", exc_info=True)
+            return False
 
     # ------------------------------ wake switch ------------------------------
     def _toggle_wake(self, force_off: bool = False) -> None:
@@ -752,7 +775,10 @@ class Controller:
                 getattr(self.speaker, "last_engine", None), ok,
             )
             if not ok:
-                log.warning("Speech output failed for reply")
+                if getattr(self.speaker, "was_interrupted", False):
+                    log.info("Reply speech interrupted by user")
+                else:
+                    log.warning("Speech output failed for reply")
         else:
             log.info("Muted; reply text: %s", reply.text[:80])
         self.busy = False
@@ -911,6 +937,30 @@ def _start_hotkeys(controller: Controller, cfg: dict, enabled: bool = True):
     return started
 
 
+def _handle_ui_speak(controller: Controller, cmd: str) -> None:
+    """Route one command from the overlay's primary button / menu."""
+    if cmd == "cancel":
+        if controller.working:
+            controller.cancel_current()
+        else:
+            controller.submit("cancel")
+    elif cmd == "stop_speaking":
+        # UI thread: interrupt the voice immediately without waiting for the
+        # controller's speak() call to finish naturally.
+        controller.stop_speaking()
+    else:
+        controller.request_button()
+
+
+def _tray_speak_label(controller: Controller) -> str:
+    """Text of the one speak/stop tray item, evaluated whenever the menu is built."""
+    if getattr(controller, "working", False):
+        return "停止任务"
+    if getattr(controller, "busy", False):
+        return "停止说话"
+    return "开始说话"
+
+
 def _start_tray(ui: AssistantUI, controller: Controller, on_quit: Callable[[], None]):
     """Small notification-area icon with a menu for show / listen / wake / quit."""
     try:
@@ -923,12 +973,16 @@ def _start_tray(ui: AssistantUI, controller: Controller, on_quit: Callable[[], N
         def action(fn):
             return lambda icon, item: fn()
 
+        def speak_item_text(_item) -> str:
+            # pystray evaluates callable labels whenever the tray menu is rebuilt.
+            return _tray_speak_label(controller)
+
         menu = pystray.Menu(
             pystray.MenuItem("显示助手", action(lambda: ui.schedule(controller.submit, "show")), default=True),
             pystray.MenuItem("打开对话记录", action(lambda: ui.schedule(ui.open_history))),
             pystray.MenuItem("Token 用量", action(lambda: ui.schedule(ui.open_token_usage))),
             pystray.MenuItem("切换悬浮球 / 完整面板", action(lambda: ui.schedule(ui.toggle_compact))),
-            pystray.MenuItem("开始说话 / 停止任务", action(lambda: ui.schedule(controller.request_button))),
+            pystray.MenuItem(speak_item_text, action(lambda: ui.schedule(controller.request_button))),
             pystray.MenuItem("键盘输入…", action(lambda: ui.schedule(ui.open_composer))),
             pystray.MenuItem("暂停 / 恢复语音唤醒", action(lambda: ui.schedule(controller.submit, "toggle_wake"))),
             pystray.MenuItem("隐藏到后台", action(lambda: ui.schedule(controller.submit, "hide"))),
@@ -988,13 +1042,7 @@ def main(argv: list[str] | None = None) -> int:
         controller = Controller(cfg, ui, tools, llm, speaker, mute=args.mute, listen_ducker=listen_ducker)
         # Wire UI buttons now that the controller exists.
         def on_speak(cmd: str) -> None:
-            if cmd == "cancel":
-                if controller.working:
-                    controller.cancel_current()
-                else:
-                    controller.submit("cancel")
-            else:
-                controller.request_button()
+            _handle_ui_speak(controller, cmd)
 
         ui.on_speak = on_speak
         ui.on_toggle_wake = lambda: controller.submit("toggle_wake")

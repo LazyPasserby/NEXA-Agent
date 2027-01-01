@@ -123,7 +123,7 @@ HINTS: Dict[str, Dict[str, str]] = {
         "standby": "叫一声“初音未来”，我随时来搭把手。",
         "listening": "你说，我听着呢。想到什么就说什么。",
         "thinking": "让我转一转脑筋，马上就好。",
-        "speaking": "我把想到的说给你听。",
+        "speaking": "我说给你听；想打断就点“停止说话”。",
         "confirm": "这件事等你点头：说“确认”，或者“取消”。",
         "paused": "先歇一会儿。想聊了，就点“恢复唤醒”。",
         "error": "刚才出了点小状况，检查一下再叫我。",
@@ -132,7 +132,7 @@ HINTS: Dict[str, Dict[str, str]] = {
         "standby": "叫一声“洛天依”，我在这儿陪你。",
         "listening": "慢慢说，我在听。",
         "thinking": "稍等片刻，我理一理思路。",
-        "speaking": "我慢慢说，你听着就好。",
+        "speaking": "我慢慢说；想打断就点“停止说话”。",
         "confirm": "想再和你确认一下：说“确认”，或者“取消”。",
         "paused": "我先安静一会儿。想聊了，点“恢复唤醒”叫我。",
         "error": "好像有点小问题，检查一下再叫我，好吗？",
@@ -141,7 +141,7 @@ HINTS: Dict[str, Dict[str, str]] = {
         "standby": "叫一声“猫河”，我在。",
         "listening": "你说，我听着。",
         "thinking": "稍等，我想一下。",
-        "speaking": "我说给你听。",
+        "speaking": "我说给你听；想打断就点“停止说话”。",
         "confirm": "这件事等你点头：说“确认”，或者“取消”。",
         "paused": "我先歇一会儿。想聊了，就点“恢复唤醒”。",
         "error": "出了点小岔子，检查一下，再叫我一次。",
@@ -591,7 +591,9 @@ class AssistantUI:
             return "停止聆听"
         if st == "thinking":
             return "停止任务"
-        if st in ("speaking", "confirm"):
+        if st == "speaking":
+            return "停止说话"
+        if st == "confirm":
             return "请稍等"
         return "开始说话"
 
@@ -1374,7 +1376,9 @@ class AssistantUI:
         if zone == "copy":
             return bool(getattr(self, "_reply_final", False))
         if zone in ("speak", "orb"):
-            return self._state not in ("speaking", "confirm")
+            # While speaking the main button is “停止说话”; while waiting for a
+            # yes/no it has no safe action and stays inert.
+            return self._state != "confirm"
         return False
 
     def copy_reply(self) -> bool:
@@ -1436,7 +1440,13 @@ class AssistantUI:
 
     def _trigger_speak(self) -> None:
         st = self._state
-        if st in ("speaking", "confirm"):
+        if st == "confirm":
+            return
+        if st == "speaking":
+            # Stops only the voice playback; the finished answer stays on screen
+            # and in the transcript.  The controller still finishes its normal
+            # “after reply” bookkeeping so the microphone is re-armed.
+            self._emit(self.on_speak, "stop_speaking")
             return
         if st in ("listening", "thinking"):
             self._emit(self.on_speak, "cancel")
