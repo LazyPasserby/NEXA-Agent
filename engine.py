@@ -227,6 +227,9 @@ class AssistantEngine:
         # When the DSH brain is active, queries that need reading web pages or
         # synthesising real answers are delegated instead of only opening a
         # search page.  Simple deterministic actions stay local and instant.
+        # Actions whose answer is purely local (an app name, a folder): never hand
+        # a failure to the cloud brain just to have it say the same thing slower.
+        LOCAL_ONLY_ACTIONS = {"open_app", "open_folder"}
         delegate_search = (
             parsed.kind == "actions"
             and self._dsh_preferred()
@@ -248,8 +251,11 @@ class AssistantEngine:
                     self._last_reply = reply
                     return EngineReply(kind="command", text=reply, mode=self.mode, tool_events=events, needs_confirmation=True)
                 if not result.get("ok"):
-                    # Nothing was changed yet: let the full agent try a smarter route.
-                    if succeeded == 0 and self._dsh_preferred():
+                    # Nothing was changed yet: let the full agent try a smarter route,
+                    # except for plain "open this app/folder" requests. Those are
+                    # answered by the local index in milliseconds; bouncing them to
+                    # the cloud brain just to hear "not found" is slow and wasteful.
+                    if succeeded == 0 and self._dsh_preferred() and action.name not in LOCAL_ONLY_ACTIONS:
                         log.info("Local action %s failed; delegating to DSH brain", action.name)
                         fallback = True
                     break

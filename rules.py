@@ -237,8 +237,16 @@ def _local_parse_single(text: str, persona: str | None = None) -> Parsed:
     m = re.match(r"^(?:请|帮我|麻烦|给我)?\s*(?:打开|启动|运行|开启|访问|进入|去)\s*(.+)$", s)
     if m:
         target = strip_punct(m.group(1)).strip()
-        # Remove mild filler words.
+        # Speech often carries a side comment: "打开我电脑里的游戏夹夹，不是这个".
+        target = re.sub(r"[，,]\s*(?:不是这个|不是那个|不对|错了|好不好|可以吗|谢谢|搜不到|找不到)[^，,]*$", "", target).strip()
+        target = re.sub(r"(?:你)?(?:搜不到|搜索不到|找不到)(?:吗|么|嘛)?$", "", target).strip()
+        # Remove mild filler words and "on my computer" phrasing.
         target = re.sub(r"^(?:一下|那个|这个|我的)\s*", "", target)
+        my_pc = re.match(r"^(?:我)?电脑(?:里的|上的|中的|里|上)?\s*$", target)
+        if my_pc:
+            target = "我的电脑"
+        elif not target.startswith(("我的电脑", "此电脑")):
+            target = re.sub(r"^(?:我)?电脑(?:里的|上的|中的|里|上)\s*", "", target).strip() or target
         target_clean = re.sub(r"(?:的)?(?:网站|网页|页面|网址)$", "", target)
         key_low = target_clean.lower().replace(" ", "")
         # Folders
@@ -268,6 +276,18 @@ def _local_parse_single(text: str, persona: str | None = None) -> Parsed:
                 return Parsed("actions", [Action("search_web", {"query": strip_punct(mm.group(1))})])
         return Parsed("actions", [Action("open_app", {"name": app})])
 
+    # ---- spoken app name + complaint, e.g. "游戏佳将你搜索不到吗？" ----
+    mc = re.match(r"^(.+?)(?:你)?(?:搜不到|搜索不到|找不到)(?:吗|么|嘛)?$", s)
+    if mc:
+        cand = strip_punct(mc.group(1)).strip()
+        cand = re.sub(r"^(?:我)?电脑[里的上中]*", "", cand).strip()
+        if 1 <= len(cand) <= 12 and not re.search(r"[，,。!?！？]", cand):
+            try:
+                from app_index import get_index
+                if get_index().best(cand) is not None:
+                    return Parsed("actions", [Action("open_app", {"name": cand})])
+            except Exception:
+                pass
     return Parsed("none")
 
 

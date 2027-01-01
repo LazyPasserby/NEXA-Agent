@@ -937,6 +937,18 @@ def _start_hotkeys(controller: Controller, cfg: dict, enabled: bool = True):
     return started
 
 
+def _warm_app_index() -> None:
+    """Build the local application index in the background so the first
+    "open X" is instant instead of paying the scan cost."""
+    try:
+        import app_index
+        idx = app_index.get_index()
+        idx.build()
+        log.info("App index ready: %d entries", len(idx.entries))
+    except Exception:
+        log.warning("App index warm-up failed", exc_info=True)
+
+
 def _handle_ui_speak(controller: Controller, cmd: str) -> None:
     """Route one command from the overlay's primary button / menu."""
     if cmd == "cancel":
@@ -1113,6 +1125,7 @@ def main(argv: list[str] | None = None) -> int:
         tray = _start_tray(ui, controller, on_close)
 
         # Pre-synthesize the wake acknowledgement in the background to make the first reply snappy.
+        threading.Thread(target=_warm_app_index, name="kurisu-app-index-warm", daemon=True).start()
         if not args.mute:
             warm_texts = [persona_line(speaker.voice_preset(), key) for key in ("listening", "cancel")]
             warm_texts = [t for t in warm_texts if t]

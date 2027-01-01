@@ -158,16 +158,27 @@ class EngineDelegationTests(unittest.TestCase):
         self.assertEqual(brain.calls, [])
         self.assertTrue(r.tool_events and r.tool_events[0]["tool"] == "open_app")
 
-    def test_failed_local_action_falls_back_to_dsh(self):
+    def test_failed_open_app_stays_local_without_calling_dsh(self):
         cfg = load_config()
         brain = FakeBrain()
         tools = ToolRegistry(dry_run=True)
         tools.execute = lambda name, args=None, confirmed=False: {"ok": False, "message": "本地没找到这个应用"}
         eng = AssistantEngine(cfg, tools, llm=brain)
         r = eng.submit_text("打开一个不存在的应用")
+        self.assertFalse(r.used_llm)
+        self.assertEqual(r.text, "本地没找到这个应用")
+        self.assertEqual(brain.calls, [])
+
+    def test_failed_other_action_still_falls_back_to_dsh(self):
+        cfg = load_config()
+        brain = FakeBrain()
+        tools = ToolRegistry(dry_run=True)
+        tools.execute = lambda name, args=None, confirmed=False: {"ok": False, "message": "本地没做成"}
+        eng = AssistantEngine(cfg, tools, llm=brain)
+        r = eng.submit_text("截个图")
         self.assertTrue(r.used_llm)
         self.assertEqual(r.text, "云端回答")
-        self.assertEqual(brain.calls, ["打开一个不存在的应用"])
+        self.assertEqual(brain.calls, ["截个图"])
 
 
 if __name__ == "__main__":

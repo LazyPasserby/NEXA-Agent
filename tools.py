@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+import logging
 import os
 import re
 import shutil
@@ -15,6 +16,8 @@ from pathlib import Path
 from typing import Any
 
 from config import DATA, SCREENSHOTS, strip_punct
+
+log = logging.getLogger("kurisu.tools")
 
 try:
     import pythoncom
@@ -254,6 +257,9 @@ class ToolRegistry:
             return _fail("要打开哪个应用呢？")
         key = re.sub(r"\s+", "", query.lower())
         entry = APP_ALIASES.get(key)
+        if not entry:
+            from app_index import clean_query
+            entry = APP_ALIASES.get(clean_query(query))
         if entry:
             kind, value, display = entry
             if kind == "exe":
@@ -274,6 +280,27 @@ class ToolRegistry:
                 query = display
             elif kind == "app":
                 query = value
+        # 0) 本机应用索引：开始菜单 / 桌面 / App Paths / 注册表，支持拼音同音与近音，全程离线。
+        try:
+            import app_index
+            idx = app_index.get_index()
+            hits = idx.find(query, limit=4)
+        except Exception:
+            hits = []
+            idx = None
+            log.warning("App index lookup failed for %r", query, exc_info=True)
+        for hit in hits:
+            if hit.score < 0.5 or hit.kind == "stub":
+                continue
+            launched = self._launch_index_entry(hit)
+            if not launched:
+                continue
+            try:
+                if idx is not None and hit.score < 0.999:
+                    idx.remember(query, hit)
+            except Exception:
+                pass
+            return _ok(f"已打开{hit.name}。", app=hit.name, matched_by="index")
         # 1) 开始菜单快捷方式（覆盖大多数已安装桌面软件）
         links = self._start_menu_links()
         nq = re.sub(r"\s+", "", query.lower())
@@ -296,6 +323,26 @@ class ToolRegistry:
                 subprocess.Popen([exe], creationflags=getattr(subprocess, "DETACHED_PROCESS", 0))
                 return _ok(f"已打开{query}。", app=query)
         return _fail(f"开始菜单里没有找到“{query}”。可以告诉我它的快捷方式全名，或者先手动打开一次。")
+
+    def _launch_index_entry(self, hit) -> bool:
+        """Start whatever the index found. Shortcuts go through the shell so
+        their arguments and working directory are honoured; bare executables
+        from the registry are started directly."""
+        try:
+            if hit.source in ("start_user", "start_common", "desktop_user", "desktop_common") and Path(hit.path).exists():
+                os.startfile(hit.path)  # type: ignore[attr-defined]
+                return True
+            target = hit.target or hit.path
+            ext = Path(target).suffix.lower()
+            if ext == ".exe" and Path(target).exists():
+                subprocess.Popen([target], cwd=str(Path(target).parent), creationflags=getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0))
+                return True
+            if ext in (".bat", ".cmd", ".url", ".lnk") and Path(target).exists():
+                os.startfile(target)  # type: ignore[attr-defined]
+                return True
+        except Exception:
+            log.warning("Could not launch indexed app %r (%s)", getattr(hit, "name", ""), getattr(hit, "target", ""), exc_info=True)
+        return False
 
     def _start_menu_links(self) -> list[tuple[str, str]]:
         now = time.time()
