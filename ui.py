@@ -32,12 +32,14 @@ from token_usage import TokenLedger
 from token_window import TokenUsageWindow
 from transcript import TranscriptStore
 from ui_assets import (
-    BASE_W, BTN_SPEAK, BTN_VOICE, BTN_WAKE, COMPACT_H, COMPACT_LABEL_CY, COMPACT_ORB_PX, COMPACT_ORB_TOP, COMPACT_W, FONT_FAMILY,
-    GLASS_ALPHA, GLASS_TINT, HIDE_BOX, HUD_SCALES, INK, KEY_HEX,
+    BASE_W, BTN_SPEAK, BTN_VOICE, BTN_WAKE, COMPACT_H, COMPACT_LABEL_CY, COMPACT_ORB_PX, COMPACT_ORB_TOP, COMPACT_W, COPY_BOX, FONT_FAMILY,
+    GLASS_ALPHA, GLASS_TINT, HERO_ORB_BOX, HIDE_BOX, HUD_SCALES, INK, KEY_HEX, REPLY_CARD, TOKEN_BOX, TYPE_BOX,
     ORB_FRAMES, ORB_POS, ORB_PX, STATES, TOP_PILL, TRANSCRIPT_BOX, build_background,
-    ensure_assets, normalize_hud_scale, orb_frame,
+    ensure_assets, normalize_hud_scale, orb_frame, orb_frame_rgba,
 )
 from ui_text import LayeredTextOverlay, TextSpec, render_text_layer
+from ui_stage import ACCENTS as THEME_ACCENTS, shell_chrome
+from ui_layout import CARD_X, CARD_RIGHT, CARD_LABEL_TY, CARD_LABEL_CY, CARD_BODY_Y, CARD_META_TY, CARD_USER_Y, CARD_TEXT_WIDTH, HINTS_EXTRA, REPLY_MAX_LINES, token_summary
 
 log = logging.getLogger("kurisu.ui")
 INK_HEX = "#1D1D1F"
@@ -164,6 +166,9 @@ class AssistantUI:
         on_quit: Optional[Callable[[], None]] = None,
         transcript_store: Optional[TranscriptStore] = None,
         token_ledger: Optional[TokenLedger] = None,
+        on_text: Optional[Callable[[str], None]] = None,
+        on_compose_open: Optional[Callable[[], None]] = None,
+        on_compose_close: Optional[Callable[[], None]] = None,
     ):
         try:
             ctypes.windll.shcore.SetProcessDpiAwareness(2)
@@ -189,6 +194,14 @@ class AssistantUI:
         self._token_ledger = token_ledger if token_ledger is not None else TokenLedger()
         self._token_win: Optional[TokenUsageWindow] = None
         self._token_restore = False
+        self._typing = False
+        self._composer: Optional[tk.Toplevel] = None
+        self._composer_entry = None
+        self._composer_var = None
+        self._composer_hint = None
+        self._feedback = ""
+        self._feedback_after = None
+        self._skin_cache = {}
 
         ui_cfg = cfg.get("ui") if isinstance(cfg.get("ui"), dict) else {}
         self.hud_scale = normalize_hud_scale(ui_cfg.get("hud_scale"))
@@ -201,6 +214,8 @@ class AssistantUI:
         self.orb_w, self.orb_h = COMPACT_W, COMPACT_H
 
         self.persona = normalize_persona(cfg.get("active_voice")) or DEFAULT_PERSONA
+        saved_accent = ui_cfg.get("accent")
+        self._accent = saved_accent if saved_accent in THEME_ACCENTS else None
         self._wake_enabled = bool(cfg.get("wake_enabled", True))
         self._state = "standby" if self._wake_enabled else "paused"
         self._last_user = None
@@ -211,6 +226,12 @@ class AssistantUI:
         self.on_hide = on_hide or (lambda: None)
         self.on_voice = on_voice
         self.on_quit = on_quit
+        self.on_text = on_text
+        self.on_compose_open = on_compose_open
+        self.on_compose_close = on_compose_close
+        self._reply_final = False
+        self._draft = ""
+        self._composer_notified = False
 
         self.compact = bool(ui_cfg.get("compact_mode", True))
         self.visible = True
@@ -257,6 +278,7 @@ class AssistantUI:
         self.set_reply(self._reply_text)
         self._apply_persona_visual()
         self._apply_compact_visual(persist=False)
+        self._render_token_summary()
 
         self.root.after(120, self._apply_noactivate)
         self.root.after(20, self._drain)
@@ -269,16 +291,18 @@ class AssistantUI:
     def _make_fonts(self) -> None:
         # 字号为逻辑像素，乘 HUD 倍率；tkfont 用于测量/换行与原生菜单，
         # 画布上的文字改由 ui_text 的 FreeType 图层渲染（像素级抗锯齿）。
-        self.f_pill = self._font(12.0, "bold")
-        self.f_eyebrow = self._font(12.0, "bold")
-        self.f_title = self._font(40, "bold")
+        self.f_pill = self._font(12.5, "bold")
+        self.f_eyebrow = self._font(11.5, "bold")
+        self.f_title = self._font(43, "bold")
         self.f_hint = self._font(15.5)
         self.f_tag = self._font(13.0)
         self.f_tag_bold = self._font(13.0, "bold")
-        self.f_user = self._font(15.5)
-        self.f_reply = self._font(17.0)
+        self.f_user = self._font(14.0)
+        self.f_reply = self._font(16.5)
         self.f_btn = self._font(15.0, "bold")
         self.f_smallbtn = self._font(14.0, "bold")
+        self.f_cardmeta = self._font(10.5, "bold")
+        self.f_mini = self._font(11.0, "bold")
         self.f_voice = self._font(15.0, "bold")
         # 悬浮球是固定 100px 的专用小球，下面状态字固定 16px，不跟 HUD 缩放乘。
         self.f_orb = tkfont.Font(root=self.root, family=FONT_FAMILY, size=-16, weight="bold")
@@ -294,6 +318,15 @@ class AssistantUI:
         x, y = (lx, ly) if physical else (lx * self.s, ly * self.s)
         self._text_specs[key] = TextSpec(str(text), int(round(x)), int(round(y)), px, weight, str(fill), anchor)
         return key
+
+    def _render_token_summary(self) -> None:
+        """顶栏 Token 胶囊只显示真实账本的累计；不伪造数字。"""
+        spec = getattr(self, "_text_specs", {}).get(getattr(self, "token_id", ""), None)
+        if spec is None:
+            return
+        spec.text = token_summary(getattr(self, "_token_ledger", None))
+        if hasattr(self, "_text_overlay"):
+            self._redraw_text_overlay()
 
     def _set_text(self, key: str, text=None, fill=None, redraw: bool = True) -> None:
         spec = self._text_specs.get(key)
@@ -346,21 +379,56 @@ class AssistantUI:
         self._text_specs = {}
         p = get_persona(self.persona)
         ink = self._accent_ink(p)
-        self.pill_id = self._text((TOP_PILL[0] + TOP_PILL[2]) / 2.0, (TOP_PILL[1] + TOP_PILL[3]) / 2.0, "悬浮球", self.f_pill, "#3A3A3C", anchor="center")
-        self.history_id = self._text((TRANSCRIPT_BOX[0] + TRANSCRIPT_BOX[2]) / 2.0, (TRANSCRIPT_BOX[1] + TRANSCRIPT_BOX[3]) / 2.0, "记录", self.f_pill, "#3A3A3C", anchor="center")
-        self.eyebrow_id = self._text(206, 60, p.eyebrow, self.f_eyebrow, ink)
-        self.title_id = self._text(203, 77, TITLES["standby"], self.f_title, INK)
-        self.hint_id = self._text(206, 134, "", self.f_hint, "#444448")
-        self.user_label_id = self._text(36, 194, "你", self.f_tag, "#66666C")
-        self.user_id = self._text(64, 191, "", self.f_user, "#2F2F33")
-        self.reply_label_id = self._text(36, 216, p.name, self.f_tag_bold, ink)
-        self.reply_id = self._text(36, 235, "", self.f_reply, INK)
-        self.btn_speak_id = self._text((BTN_SPEAK[0] + BTN_SPEAK[2]) / 2.0, (BTN_SPEAK[1] + BTN_SPEAK[3]) / 2.0, "开始说话", self.f_btn, "#FFFFFF", anchor="center")
-        self.btn_wake_id = self._text((BTN_WAKE[0] + BTN_WAKE[2]) / 2.0, (BTN_WAKE[1] + BTN_WAKE[3]) / 2.0, "暂停唤醒", self.f_smallbtn, INK, anchor="center")
-        self.voice_id = self._text(368, (BTN_VOICE[1] + BTN_VOICE[3]) / 2.0, p.name, self.f_voice, INK, anchor="center")
-        dcx, dcy, dr = 314.0 * self.s, 338.0 * self.s, 3.4 * self.s
-        self.voice_dot_id = self.canvas.create_oval(int(round(dcx - dr)), int(round(dcy - dr)), int(round(dcx + dr)), int(round(dcy + dr)), fill=_hex(p.palette[0]), outline="", tags=("ui",))
+        def mid(box):
+            return ((box[0] + box[2]) / 2.0, (box[1] + box[3]) / 2.0)
+        # Top navigation: each label names its real action. The token count lives in the history window.
+        self.history_id = self._text(*mid(TRANSCRIPT_BOX), "记录", self.f_pill, "#3A3A3C", anchor="center")
+        self.token_id = self._text(*mid(TOKEN_BOX), token_summary(getattr(self, "_token_ledger", None)), self.f_pill, "#3A3A3C", anchor="center")
+        self.pill_id = self._text(*mid(TOP_PILL), "悬浮球", self.f_pill, "#3A3A3C", anchor="center")
+        self.eyebrow_id = self._text(164, 52, p.eyebrow, self.f_eyebrow, ink)
+        self.title_id = self._text(162, 71, TITLES["standby"], self.f_title, INK)
+        self.hint_id = self._text(165, 131, "", self.f_hint, "#444448")
+        # Conversation card: answer first, small meta row and a subdued previous utterance below.
+        self.reply_label_id = self._text(CARD_X, CARD_LABEL_TY, p.name, self.f_tag_bold, ink)
+        self.card_meta_id = self._text(CARD_X + 65, CARD_LABEL_TY + 0.5, "", self.f_cardmeta, "#77777C")
+        self.reply_id = self._text(CARD_X, CARD_BODY_Y, "", self.f_reply, INK)
+        self.user_label_id = self._text(CARD_X, CARD_META_TY, "你说", self.f_cardmeta, "#77777C")
+        self.user_id = self._text(CARD_RIGHT, CARD_META_TY + 0.5, "", self.f_user, "#5E5E63", anchor="e")
+        self.copy_id = self._text(329, CARD_LABEL_CY, "复制", self.f_mini, "#55555C", anchor="center")
+        self.type_id = self._text(399, CARD_LABEL_CY, "输入", self.f_mini, "#55555C", anchor="center")
+        self.btn_speak_id = self._text(*mid(BTN_SPEAK), "开始说话", self.f_btn, "#FFFFFF", anchor="center")
+        self.btn_wake_id = self._text(*mid(BTN_WAKE), "暂停唤醒", self.f_smallbtn, INK, anchor="center")
+        self.voice_id = self._text(371, (BTN_VOICE[1] + BTN_VOICE[3]) / 2.0, p.name, self.f_voice, INK, anchor="center")
+        self.hide_id = self._text(*mid(HIDE_BOX), "隐藏", self.f_pill, "#3A3A3C", anchor="center")
         self.orb_label_id = self._text(COMPACT_W / 2.0, COMPACT_LABEL_CY, "", self.f_orb, INK_HEX, anchor="center", physical=True)
+        self._set_text(self.orb_label_id, ORB_STATUS.get(self._state, ORB_STATUS["standby"]), redraw=False)
+        self._render_reply_card()
+        # 反馈条放在眉题与复制/输入按钮之间，不盖住按钮。
+        self.feedback_id = self._text(292.0, CARD_LABEL_TY + 0.5, "", self.f_cardmeta, "#686871", anchor="e")
+
+    def _show_feedback(self, text: str, clear_after_ms: int = 1800) -> None:
+        if getattr(self, "_feedback_after", None) is not None:
+            try:
+                self.root.after_cancel(self._feedback_after)
+            except tk.TclError:
+                pass
+        self._feedback = text
+        spec = self._text_specs.get(getattr(self, "feedback_id", ""))
+        if spec is not None:
+            self._set_text(self.feedback_id, text)
+        self._render_reply_card()
+        if text and clear_after_ms > 0:
+            self._feedback_after = self.root.after(clear_after_ms, self._clear_feedback)
+
+    def _clear_feedback(self) -> None:
+        self._feedback_after = None
+        self._feedback = ""
+        if not self._closing and getattr(self, "feedback_id", None) in self._text_specs:
+            self._set_text(self.feedback_id, "")
+            self._render_reply_card()
+
+    def _menu_theme(self, pid: str) -> None:
+        self.set_accent(pid)
 
     def _make_menu(self) -> None:
         self.voice_var = tk.StringVar(master=self.root, value=self.persona)
@@ -388,6 +456,16 @@ class AssistantUI:
         for sc, label in HUD_SCALES:
             self.scale_menu.add_radiobutton(label=label, variable=self.scale_var, value="%.1f" % sc, command=(lambda v=sc: self.set_hud_scale(v)))
         self.menu.add_cascade(label="界面大小", menu=self.scale_menu)
+        self.theme_menu = tk.Menu(
+            self.menu, tearoff=0, bg="#FBF9F6", fg=INK_HEX,
+            activebackground="#ECE7E0", activeforeground=INK_HEX,
+            bd=0, relief="flat", font=self.f_menu,
+        )
+        for pid in PERSONA_ORDER:
+            self.theme_menu.add_command(label="%s · %s" % (THEME_ACCENTS[pid]["name"], PERSONA_LABELS[pid]), command=(lambda v=pid: self.set_accent(v)))
+        self.menu.add_cascade(label="配色", menu=self.theme_menu)
+        self.menu.add_command(label="复制最近回复", command=self.copy_reply)
+        self.menu.add_command(label="键盘输入…", command=self.open_composer)
         self.menu.add_command(label="隐藏到后台", command=self._menu_hide)
         self.menu.add_separator()
         self.menu.add_command(label="退出 NEXA", command=self._menu_quit)
@@ -435,14 +513,49 @@ class AssistantUI:
 
     def _apply_persona_visual(self) -> None:
         p = get_persona(self.persona)
-        ink = self._accent_ink(p)
+        ink = self._accent_ink_for(p, getattr(self, "_accent", None) or self.persona)
         self._set_text(self.eyebrow_id, p.eyebrow, ink, redraw=False)
         self._set_text(self.reply_label_id, p.name, ink, redraw=False)
         self._set_text(self.voice_id, persona_label(self.persona), redraw=False)
-        self.canvas.itemconfigure(self.voice_dot_id, fill=_hex(p.palette[0]))
+        self._apply_skin()
         self._render_status()
 
+    def _apply_skin(self) -> None:
+        """Repaint the transparent canvas chrome only when the visual tint changes."""
+        preset = getattr(self, "_accent", None) or self.persona
+        if preset not in THEME_ACCENTS:
+            preset = "maohe"
+        key = (preset, self.hud_scale)
+        if getattr(self, "_skin_key", None) == key or getattr(self, "canvas", None) is None:
+            return
+        img = self._skin_cache.get(key)
+        if img is None:
+            img = ImageTk.PhotoImage(image=shell_chrome(preset, self.hud_scale), master=self.root)
+            self._skin_cache[key] = img
+            if len(self._skin_cache) > 9:
+                self._skin_cache.pop(next(iter(self._skin_cache)))
+        self._skin_key = key
+        self.canvas.itemconfigure(self.bg_id, image=img)
+
+    def _render_reply_card(self) -> None:
+        meta = getattr(self, "card_meta_id", None)
+        if meta is None:
+            return
+        if getattr(self, "_feedback", ""):
+            self._set_text(meta, "", redraw=False)
+            return
+        text = str(getattr(self, "_reply_text", "") or "")
+        plain = " ".join(text.split())
+        if not plain or not getattr(self, "_has_reply", False):
+            self._set_text(meta, "", redraw=False)
+        elif getattr(self, "_reply_final", False) and getattr(self, "_trunc", False):
+            self._set_text(meta, "已截短 · 完整原文看「记录」", redraw=False)
+        else:
+            self._set_text(meta, "", redraw=False)
+
     def _hint(self, p, st: str) -> str:
+        if getattr(self, "_typing", False) and st in ("standby", "paused", "error"):
+            return HINTS_EXTRA["typing"]
         return HINTS.get(p.id, HINTS[DEFAULT_PERSONA]).get(st, "")
 
     @staticmethod
@@ -459,7 +572,8 @@ class AssistantUI:
         st = self._state if self._state in STATES else "standby"
         p = get_persona(self.persona)
         self._set_text(self.title_id, TITLES.get(st, TITLES["standby"]), redraw=False)
-        self._set_text(self.hint_id, self._wrap_hint(self._hint(p, st), int(HINT_WRAP_WIDTH * self.s)), redraw=False)
+        hint = self._hint(p, st)
+        self._set_text(self.hint_id, self._wrap_hint(hint, int(HINT_WRAP_WIDTH * self.s)), redraw=False)
         self._set_text(self.btn_speak_id, self._speak_label(st), redraw=False)
         self._set_text(self.btn_wake_id, "暂停唤醒" if self._wake_enabled else "恢复唤醒", redraw=False)
         self._set_text(self.orb_label_id, ORB_STATUS.get(st, ORB_STATUS["standby"]), redraw=False)
@@ -473,52 +587,68 @@ class AssistantUI:
             text = text[:-1]
         return text.rstrip() + ell
 
-    def _wrap_reply(self, text: str, max_px: int, max_lines: int = 3) -> str:
-        text = str(text or "").replace("**", "").replace(chr(96), "")
-        text = " ".join(text.split())
-        if not text:
-            return ""
+    def _wrap_reply(self, text: str, max_px: int, max_lines: int = 4) -> str:
+        return self._wrap_reply_ex(text, max_px, max_lines)[0]
+
+    def _wrap_reply_ex(self, text: str, max_px: int, max_lines: int = 4):
+        """Card body keeps list/paragraph boundaries and avoids punctuation at line start.
+
+        The original text is never modified: copy and the transcript window use it.
+        Returns (wrapped_text, truncated) so the card can say the preview was shortened.
+        """
         no_line_start = "，。、；：！？）》」』】”’…,.!?;:)"
         no_line_end = "（《「『【“‘("
-        lines: List[str] = []
-        cur = ""
-        i = 0
-        n = len(text)
+        result: List[str] = []
         truncated = False
-        while i < n:
-            ch = text[i]
-            if not cur or self.f_reply.measure(cur + ch) <= max_px:
-                cur += ch
-                i += 1
-            else:
-                if ch in no_line_start:
-                    # Let closing punctuation hang at the end of the line instead of
-                    # starting the next one with "。" or "，".
-                    cur += ch
-                    i += 1
-                    continue
-                hold = ""
-                if len(cur) > 1 and cur[-1] in no_line_end:
-                    # Never leave an opening quote/bracket stranded at a line end.
-                    hold, cur = cur[-1], cur[:-1]
-                lines.append(cur)
-                cur = ""
-                if len(lines) >= max_lines:
+        for paragraph in str(text or "").replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+            remaining = " ".join(paragraph.split())
+            if not remaining:
+                if result and result[-1] != "" and len(result) < max_lines:
+                    result.append("")
+                continue
+            if len(result) >= max_lines:
+                truncated = True
+                break
+            while remaining:
+                if len(result) >= max_lines:
                     truncated = True
                     break
-                cur = hold
-        if not truncated:
-            if cur:
-                lines.append(cur)
-            if len(lines) > max_lines:
-                truncated = True
-                lines = lines[:max_lines]
-        if truncated and lines:
-            last = lines[-1]
-            while last and self.f_reply.measure(last + "…") > max_px:
-                last = last[:-1]
-            lines[-1] = last + "…"
-        return chr(10).join(lines)
+                # Binary search longest prefix that fits; avoids quadratic shrinking on long replies.
+                lo, hi = 1, len(remaining)
+                best = 0
+                while lo <= hi:
+                    md = (lo + hi) // 2
+                    if self.f_reply.measure(remaining[:md]) <= max_px:
+                        best, lo = md, md + 1
+                    else:
+                        hi = md - 1
+                if best == 0:
+                    best = 1
+                cur, rest = remaining[:best], remaining[best:]
+                while rest and rest[0] in no_line_start and best < len(remaining):
+                    cur, rest = remaining[:best + 1], remaining[best + 1:]
+                    best += 1
+                while rest and len(cur) > 1 and cur[-1] in no_line_end:
+                    rest = cur[-1] + rest
+                    cur = cur[:-1]
+                # Prefer whitespace boundary for latin prose, not for CJK or markdown characters.
+                if rest and rest[0].isascii() and rest[0].isalnum() and cur[-1].isascii() and cur[-1].isalnum():
+                    cut = cur.rfind(" ")
+                    if cut > len(cur) // 2:
+                        rest = cur[cut + 1:] + rest
+                        cur = cur[:cut]
+                if len(result) + 1 >= max_lines and rest:
+                    last = cur
+                    while last and self.f_reply.measure(last + "…") > max_px:
+                        last = last[:-1]
+                    result.append(last.rstrip() + "…")
+                    truncated = True
+                    break
+                result.append(cur.rstrip())
+                remaining = rest.lstrip()
+        while result and result[-1] == "":
+            result.pop()
+        return chr(10).join(result[:max_lines]), bool(truncated)
 
     def _wrap_hint(self, text: str, max_px: int) -> str:
         """给提示语排版：优先在标点后换行；行首不放收尾标点，行尾不留开引号。"""
@@ -576,22 +706,70 @@ class AssistantUI:
         self._last_user = text
         if text:
             clean = " ".join(str(text).split())
-            self._set_text(self.user_id, self._elide(clean, self.f_user, int(368 * self.s)), "#2F2F33")
+            self._set_text(self.user_id, self._elide(clean, self.f_user, int(CARD_TEXT_WIDTH * self.s)), "#48484D")
         else:
-            self._set_text(self.user_id, "叫我的名字，或点“开始说话”", "#6E6E72")
+            self._set_text(self.user_id, "还没有提问", "#818186")
 
     def set_reply(self, text) -> None:
+        """Show text on the card. Any new text is not a finished reply until set_status("speaking").
+
+        The full original stays in _reply_text for copy/transcript; the card only shows a
+        wrapped preview of at most REPLY_MAX_LINES lines.
+        """
         self._reply_text = str(text or "")
-        wrapped = self._wrap_reply(self._reply_text, int(396 * self.s), 3)
-        self._set_text(self.reply_id, wrapped)
+        self._reply_final = False
+        self._has_reply = bool(self._last_user)
+        wrapped, truncated = self._wrap_reply_ex(self._reply_text, int(CARD_TEXT_WIDTH * self.s), REPLY_MAX_LINES)
+        self._trunc = bool(truncated)
+        self._set_text(self.reply_id, wrapped, redraw=False)
+        self._render_reply_card()
+        self._redraw_text_overlay()
+
+    def set_accent(self, preset: str) -> None:
+        """Local visual theme, persisted with ui preferences. Does not switch voice/wake word."""
+        if preset not in THEME_ACCENTS or getattr(self, "_closing", True):
+            return
+        self._accent = preset
+        self._persist_ui(accent=preset)
+        p = get_persona(self.persona)
+        self._set_text(self.reply_label_id, p.name, self._accent_ink_for(p, preset), redraw=False)
+        self._set_text(self.eyebrow_id, p.eyebrow, self._accent_ink_for(p, preset), redraw=False)
+        self._apply_skin()
+        self._redraw_text_overlay()
+
+    @staticmethod
+    def _accent_ink_for(p, preset: str) -> str:
+        rgb = THEME_ACCENTS.get(preset, THEME_ACCENTS["maohe"])["muted"]
+        return "#%02X%02X%02X" % tuple(int(round(c * 0.79 + INK[i] * 0.21)) for i, c in enumerate(rgb))
 
     def set_status(self, state) -> None:
         st = state if state in STATES else "standby"
         if st == "standby" and not self._wake_enabled:
             st = "paused"
         self._state = st
+        if st in ("listening", "thinking", "speaking", "confirm"):
+            self._typing = False
+        if st == "speaking":
+            # Reaching "speaking" with a real user question and non-empty text marks an answer.
+            self._reply_final = bool(getattr(self, "_has_reply", False)) and bool(str(getattr(self, "_reply_text", "") or "").strip())
+        elif st in ("thinking", "error"):
+            # A new request or a failure invalidates the previous finished answer.
+            self._reply_final = False
+        self._render_reply_card()
         self._render_status()
         self._refresh_cursor()
+
+    def mark_reply_final(self) -> bool:
+        """Controller calls this only for a real final answer (same path as _speak_result).
+
+        Greeting, thinking placeholders, errors, busy notices and voice-switch previews
+        never call this, so they can never be copied as an answer.
+        """
+        self._reply_final = bool(getattr(self, "_has_reply", False)) and bool(str(getattr(self, "_reply_text", "") or "").strip())
+        self._render_reply_card()
+        self._refresh_cursor()
+        self._redraw_text_overlay()
+        return self._reply_final
 
     def set_wake_enabled(self, enabled) -> None:
         self._wake_enabled = bool(enabled)
@@ -624,6 +802,7 @@ class AssistantUI:
             return
         if not self._token_ledger.add(usage):
             return
+        self._render_token_summary()
         if self._history_win is not None:
             try:
                 self._history_win.refresh_token_usage()
@@ -685,9 +864,155 @@ class AssistantUI:
         if win is not None:
             win.show()
 
+    # ------------------------------------------------------------------ keyboard composer
+    def _composer_style(self) -> tuple[str, str, str, str]:
+        tone = THEME_ACCENTS.get(getattr(self, "_accent", None) or self.persona, THEME_ACCENTS["maohe"])
+        return "#FAF8F5", "#34343A", "#8A7460", "#FFFFFF"
+
+    def _place_composer(self) -> None:
+        win = getattr(self, "_composer", None)
+        if win is None:
+            return
+        try:
+            if win.state() != "normal":
+                return
+            l, t, r, b = self._work_area()
+            w = min(540, max(300, r - l - 32))
+            h = 104
+            rx, ry = self.root.winfo_x(), self.root.winfo_y()
+            if self.compact:
+                x = rx - (w - self.orb_w - 8)
+                above = ry - h - 8
+                below = ry + self.orb_h + 8
+            else:
+                x = rx + int(round((self.W - w) / 2.0))
+                above = ry - h - 12
+                below = ry + self.H + 12
+            x = max(l + 8, min(int(x), r - w - 8))
+            lo, hi = t + 8, b - h - 8
+            # 主窗贴着屏幕顶部时上方放不下：改放到主窗下方，避免盖住顶栏按钮。
+            if above >= lo:
+                y = above
+            elif below <= hi:
+                y = below
+            else:
+                y = max(lo, min(int(above), hi))
+            win.geometry("%dx%d+%d+%d" % (w, h, x, y))
+        except tk.TclError:
+            pass
+
+    def open_composer(self) -> bool:
+        """A small real text-entry window; does not open a console or navigate a browser."""
+        if self._closing:
+            return False
+        if self._composer is not None:
+            try:
+                self._place_composer()
+                self._composer.deiconify()
+                self._composer.lift()
+                self._composer.focus_force()
+                self._composer_entry.focus_set()
+                return True
+            except tk.TclError:
+                self._composer = None
+        bg, fg, muted, white = self._composer_style()
+        win = tk.Toplevel(self.root)
+        win.withdraw()
+        win.title("NEXA · 输入一句")
+        win.configure(bg=bg)
+        win.resizable(False, False)
+        try:
+            win.attributes("-topmost", bool((self.cfg.get("ui") or {}).get("always_on_top", True)))
+        except tk.TclError:
+            pass
+        box = tk.Frame(win, bg=bg, padx=14, pady=10)
+        box.pack(fill="both", expand=True)
+        self._composer_var = tk.StringVar(master=win, value=str(getattr(self, "_draft", "") or ""))
+        entry = tk.Entry(box, textvariable=self._composer_var, font=self.f_user, bg=white, fg=fg,
+                         insertbackground=fg, relief="flat", highlightthickness=1,
+                         highlightbackground="#D8D0C7", highlightcolor="#A9937F")
+        entry.pack(fill="x", ipady=7)
+        self._composer_hint = tk.Label(box, text="Enter 发送 · Esc 关闭 · 不会提交空消息", bg=bg, fg=muted, font=self.f_cardmeta)
+        self._composer_hint.pack(anchor="w", pady=(7, 0))
+        self._composer = win
+        self._composer_entry = entry
+        entry.bind("<Return>", self._submit_composer)
+        entry.bind("<Escape>", lambda event: self.close_composer())
+        win.protocol("WM_DELETE_WINDOW", self.close_composer)
+        win.bind("<Configure>", lambda event: None)
+        self._composer_notified = True
+        win.deiconify()
+        self._place_composer()
+        if callable(self.on_compose_open):
+            self._emit(self.on_compose_open)
+        try:
+            win.lift()
+            win.focus_force()
+            entry.focus_set()
+            entry.icursor("end")
+        except tk.TclError:
+            pass
+        return True
+
+    def _submit_composer(self, event=None) -> str:
+        raw = str(self._composer_var.get()) if self._composer_var is not None else ""
+        if not raw.strip():
+            self._show_feedback("还没有输入内容")
+            return "break"
+        if not callable(self.on_text):
+            self._show_feedback("键盘输入尚未接通")
+            return "break"
+        self._draft = raw
+        if not self._emit(self.on_text, raw):
+            # Keep the draft and the editor open so the user can retry.
+            self._show_feedback("刚才没发出去，请再试一次")
+            return "break"
+        self._draft = ""
+        try:
+            if self._composer_var is not None:
+                self._composer_var.set("")
+        except tk.TclError:
+            pass
+        self.close_composer()
+        return "break"
+
+    def close_composer(self) -> None:
+        win = getattr(self, "_composer", None)
+        if win is None:
+            return
+        # Closing (Esc / X / hide) keeps an unsent draft for next time; it never submits or cancels work.
+        try:
+            if self._composer_var is not None:
+                raw = str(self._composer_var.get())
+                if raw.strip():
+                    self._draft = raw
+        except tk.TclError:
+            pass
+        try:
+            win.withdraw()
+            win.destroy()
+        except tk.TclError:
+            pass
+        self._composer = None
+        self._composer_entry = None
+        self._composer_var = None
+        self._composer_hint = None
+        if self._composer_notified:
+            self._composer_notified = False
+            if callable(self.on_compose_close):
+                self._emit(self.on_compose_close)
+
+    def _is_typing(self) -> bool:
+        return getattr(self, "_typing", False)
+
+    def set_typing(self, typing: bool) -> None:
+        self._typing = bool(typing)
+        self._render_status()
+
     def hide(self) -> None:
         if self._closing or not self.visible:
             return
+        self.close_composer()
         if self._history_win is not None and self._history_win.visible:
             self._history_restore = True
             self._history_win.hide()
@@ -767,6 +1092,8 @@ class AssistantUI:
         self.bg_photo = tk.PhotoImage(master=self.root, file=str(bg_path))
         self.canvas.configure(width=self.W, height=self.H)
         self.canvas.itemconfigure(self.bg_id, image=self.bg_photo)
+        self._skin_key = None
+        self._apply_skin()
         self._make_fonts()
         # 旧文字挂在旧字体上：整组删掉重建，省得逐项改字体和坐标。
         self.canvas.delete("ui")
@@ -775,11 +1102,17 @@ class AssistantUI:
         try:
             self.menu.configure(font=self.f_menu)
             self.scale_menu.configure(font=self.f_menu)
+            self.theme_menu.configure(font=self.f_menu)
         except tk.TclError:
             pass
+        # Keep the previous answer's copyable state across a HUD resize.
+        final, trunc = bool(getattr(self, "_reply_final", False)), bool(getattr(self, "_trunc", False))
         self._apply_persona_visual()
         self.set_last_user(self._last_user)
         self.set_reply(self._reply_text)
+        self._reply_final = final and bool(self._has_reply) and bool(self._reply_text.strip())
+        self._trunc = trunc
+        self._render_reply_card()
         self._refresh_cursor()
         self._apply_compact_visual(persist=False)
 
@@ -788,6 +1121,16 @@ class AssistantUI:
             return
         self._closing = True
         self._drag = None
+        if self._composer is not None:
+            try:
+                self._composer.withdraw()
+                self._composer.destroy()
+            except tk.TclError:
+                pass
+            self._composer = None
+            self._composer_entry = None
+            self._composer_var = None
+            self._composer_hint = None
         try:
             self.root.quit()
         except Exception:
@@ -871,6 +1214,7 @@ class AssistantUI:
                 x, y = self._clamp_window(self._hud_pos[0], self._hud_pos[1], w, h)
                 self._hud_pos = (x, y)
                 self.canvas.coords(self.orb_img_id, int(round(ORB_POS[0] * self.s)), int(round(ORB_POS[1] * self.s)))
+                self._apply_skin()
                 self.canvas.itemconfigure("hud_bg", state="normal")
                 self.canvas.itemconfigure("ui", state="normal")
                 self.canvas.itemconfigure("orb", state="normal")
@@ -892,6 +1236,7 @@ class AssistantUI:
         except (tk.TclError, AttributeError):
             pass
         self._refresh_cursor()
+        self._place_composer()
         self._refresh_orb(force=True)
 
     def _persist_ui(self, **values) -> None:
@@ -983,26 +1328,44 @@ class AssistantUI:
     def _zone(self, lx: float, ly: float) -> Optional[str]:
         if self.compact:
             return "orb"
-        if self._hit(BTN_SPEAK, lx, ly):
+        # Ordered by visual layer. Compact navigation is a glass pill, everything else is on the card.
+        for name, box in (("speak", BTN_SPEAK), ("wake", BTN_WAKE), ("voice", BTN_VOICE),
+                          ("history", TRANSCRIPT_BOX), ("token", TOKEN_BOX), ("compact", TOP_PILL), ("hide", HIDE_BOX)):
+            if self._hit(box, lx, ly, pad=1.0):
+                return name
+        if self._hit(COPY_BOX, lx, ly, pad=1.0):
+            return "copy"
+        if self._hit(TYPE_BOX, lx, ly, pad=1.0):
+            return "type"
+        if self._hit(HERO_ORB_BOX, lx, ly):
             return "speak"
-        if self._hit(BTN_WAKE, lx, ly):
-            return "wake"
-        if self._hit(BTN_VOICE, lx, ly):
-            return "voice"
-        if self._hit(TRANSCRIPT_BOX, lx, ly, pad=1.0):
-            return "history"
-        if self._hit(TOP_PILL, lx, ly, pad=1.0):
-            return "compact"
-        if self._hit((HIDE_BOX[0] - 4, HIDE_BOX[1] - 3, HIDE_BOX[2] + 4, HIDE_BOX[3] + 3), lx, ly):
-            return "hide"
         return None
 
     def _actionable(self, zone: Optional[str]) -> bool:
-        if zone in ("wake", "voice", "hide", "compact", "history"):
+        if zone in ("wake", "voice", "hide", "compact", "history", "token", "type"):
             return True
+        if zone == "copy":
+            return bool(getattr(self, "_reply_final", False))
         if zone in ("speak", "orb"):
             return self._state not in ("speaking", "confirm")
         return False
+
+    def copy_reply(self) -> bool:
+        """Only copy a finished real answer. Never copy a thinking placeholder or a greeting."""
+        text = str(getattr(self, "_reply_text", "") or "")
+        if not (getattr(self, "_reply_final", False) and text.strip()):
+            self._show_feedback("收到回复后可复制")
+            return False
+        try:
+            self.root.clipboard_clear()
+            self.root.clipboard_append(text)
+            self.root.update_idletasks()
+        except tk.TclError:
+            log.exception("Could not copy the last reply")
+            self._show_feedback("复制失败，请到记录窗复制")
+            return False
+        self._show_feedback("已复制完整回复")
+        return True
 
     def _refresh_cursor(self) -> None:
         if self.compact:
@@ -1039,8 +1402,10 @@ class AssistantUI:
             return
         try:
             callback(*args)
+            return True
         except Exception:
             log.exception("UI callback failed")
+        return False
 
     def _trigger_speak(self) -> None:
         st = self._state
@@ -1100,6 +1465,7 @@ class AssistantUI:
                 cx, cy = int(self.root.winfo_x()), int(self.root.winfo_y())
             except tk.TclError:
                 cx, cy = d["wx"] + (event.x_root - d["sx"]), d["wy"] + (event.y_root - d["sy"])
+            self._place_composer()
             if d.get("mode") == "hud":
                 x, y = self._clamp_window(cx, cy, self.W, self.H)
                 self._hud_pos = (x, y)
@@ -1133,6 +1499,12 @@ class AssistantUI:
             self._popup_menu()
         elif zone == "history":
             self.open_history()
+        elif zone == "token":
+            self.open_token_usage()
+        elif zone == "copy":
+            self.copy_reply()
+        elif zone == "type":
+            self.open_composer()
         elif zone == "compact":
             self.toggle_compact()
         elif zone == "hide":
@@ -1200,7 +1572,8 @@ class AssistantUI:
         persona, st, compact = key
         frames = []
         for i in range(ORB_FRAMES):
-            img = orb_frame(persona, st, i, frames=ORB_FRAMES, compact=compact)
+            # Real alpha: a plain RGB frame shows its KEY background as a grey block on the canvas.
+            img = orb_frame_rgba(persona, st, i, frames=ORB_FRAMES, compact=compact)
             frames.append(ImageTk.PhotoImage(image=img, master=self.root))
         self._frame_sets[key] = frames
         while len(self._frame_sets) > self.MAX_FRAME_SETS:

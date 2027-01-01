@@ -16,6 +16,7 @@ import time
 from typing import Any, Callable
 
 from config import ASSETS, DATA, load_config, save_config, setup_logging
+from audio_guard import ListenVolumeDucker
 from dsh_agent import DshAgent
 from engine import AssistantEngine, EngineReply
 from llm import LLMClient
@@ -29,7 +30,7 @@ log = logging.getLogger("kurisu.main")
 
 
 class Controller:
-    def __init__(self, cfg: dict, ui: AssistantUI, tools: ToolRegistry, llm: LLMClient, speaker: Speaker, mute: bool = False):
+    def __init__(self, cfg: dict, ui: AssistantUI, tools: ToolRegistry, llm: LLMClient, speaker: Speaker, mute: bool = False, listen_ducker: ListenVolumeDucker | None = None):
         self.cfg = cfg
         self.ui = ui
         self.tools = tools
@@ -50,6 +51,9 @@ class Controller:
         self.worker: threading.Thread | None = None
         self.listening = False
         self.listen_reason: str | None = None
+        # main() injects the configured Windows guard; embedded/test controllers
+        # stay inert unless explicitly supplied a ducker.
+        self.listen_ducker = listen_ducker if listen_ducker is not None else ListenVolumeDucker(enabled=False)
         self.armed_at = 0.0
         self.busy = False
         self.working = False
@@ -63,10 +67,18 @@ class Controller:
         self._steer_active = False
         self._steer_phase: str | None = None
         self._steer_deadline = 0.0
+        self._text_draft: str | None = None
+        self._typing_ui_open = False
 
     # ------------------------------ plumbing ------------------------------
     def attach_listener(self, listener: SpeechListener | None) -> None:
         self.listener = listener
+
+    def _release_listen_volume(self) -> None:
+        try:
+            self.listen_ducker.release()
+        except Exception:
+            log.warning("Could not release listening volume", exc_info=True)
 
     def submit(self, event: str, *payload: Any) -> None:
         self.control.put((event, payload))
@@ -83,6 +95,12 @@ class Controller:
         method = getattr(self.ui, "record_transcript", None)
         if callable(method):
             self.ui.schedule(method, role, text)
+
+    def _set_typing_visual(self, typing: bool) -> None:
+        """可选界面能力：旧测试替身没有 set_typing 也能继续跑控制器流程。"""
+        method = getattr(self.ui, "set_typing", None)
+        if callable(method):
+            self._ui("set_typing", typing)
 
     def _record_token_usage(self, usage) -> None:
         """可选界面能力：这次回复真实回报的 token 数交给界面记账；没有回报就不记。"""
@@ -119,6 +137,7 @@ class Controller:
                 self.listener.close()
             except Exception:
                 pass
+        self._release_listen_volume()
 
     def begin(self) -> None:
         """Called once before the Tk main loop starts."""
@@ -168,6 +187,10 @@ class Controller:
             self._on_listener_error(str(payload[0]) if payload else "")
         elif event == "voice":
             self._switch_voice(str(payload[0]) if payload else "")
+        elif event == "text":
+            self._on_typed_text(str(payload[0]) if payload else "")
+        elif event == "typing":
+            self._typing_changed(bool(payload[0]) if payload else False)
 
     # ------------------------------ microphone state ------------------------------
     def _arm_listen(self, reason: str, armed_at: float | None = None) -> bool:
@@ -182,6 +205,9 @@ class Controller:
         self.listening = True
         self.listen_reason = reason
         self.armed_at = armed_at if armed_at is not None else time.monotonic()
+        if reason not in ("wake", "steer_wake"):
+            # Only prompt/answer/confirmation capture is ducked, never passive wake.
+            self.listen_ducker.duck()
         visual = {
             "wake": "standby",
             "manual": "listening",
@@ -197,11 +223,13 @@ class Controller:
             log.exception("Failed to enable microphone: %s", exc)
             self.listening = False
             self.listen_reason = None
+            self._release_listen_volume()
             self._ui("set_status", "error")
             self._ui("set_reply", self._line("mic_error", "麦克风没有准备好，请检查麦克风后重启我。"))
             return False
 
     def _stop_listening(self) -> None:
+        self._release_listen_volume()
         if self.listener is not None:
             try:
                 self.listener.disable()
@@ -239,6 +267,7 @@ class Controller:
                 self._ui("set_last_user", None)
                 self._ui("set_reply", self._line("listening_manual", "请说，我在听。"))
                 self._ui("set_status", "listening")
+                self.listen_ducker.duck()
             return
         if self.listener is None:
             self._ui("set_status", "error")
@@ -390,6 +419,9 @@ class Controller:
     def _arm_steer_locked(self, phase: str, deadline: float | None = None) -> bool:
         if not self._steer_active or self.listener is None:
             return False
+        if phase != "command":
+            self._release_listen_volume()
+        # The steer lock also serializes timed duck/release work in this worker.
         try:
             self.listener.enable()
         except Exception:
@@ -404,6 +436,7 @@ class Controller:
         self.armed_at = now
         if phase == "command":
             self._steer_deadline = deadline if deadline is not None else now + max(1.0, self.listen_timeout)
+            self.listen_ducker.duck()
         else:
             self._steer_deadline = 0.0
         return True
@@ -468,6 +501,7 @@ class Controller:
             deadline = self._steer_deadline
             self.listening = False
             self.listen_reason = None
+            self._release_listen_volume()
         if not text:
             with self._steer_lock:
                 if self._steer_active:
@@ -588,6 +622,64 @@ class Controller:
             elif not self.busy:
                 self._ui("set_status", "paused")
 
+    # ------------------------------ keyboard / same conversation ------------------------------
+    def _typing_changed(self, active: bool) -> None:
+        """Typing never mutates the conversation; closing the editor leaves voice workflows intact."""
+        if active:
+            self._typing_ui_open = True
+            if not (self.busy or self.working):
+                self._set_typing_visual(True)
+            return
+        if not self._typing_ui_open:
+            return
+        self._typing_ui_open = False
+        if self.working or self._text_draft is not None:
+            return  # A close event arrived just after Enter; do not cancel a task already sent.
+        self._set_typing_visual(False)
+
+    def _on_typed_text(self, text: str) -> None:
+        """Enter sends exactly one non-empty message without needing the microphone.
+
+        Uses the same engine rules as speech: the current conversation mode is kept
+        (a pending confirmation only executes on an explicit yes, never on arbitrary text),
+        busy/working refuses the new message, and no auto-confirm path is added.
+        """
+        text = str(text or "").strip()
+        if not text or self.shutdown:
+            return
+        if self.busy or self.working:
+            self._set_typing_visual(False)
+            self._ui("set_reply", self._line("typing_busy", "我还在处理刚才的事。等这一轮结束，再发一次。"))
+            return
+        self._typing_ui_open = False
+        if self.listening:
+            # Stop only the microphone capture; do not discard a pending confirmation or follow-up context.
+            self._stop_listening()
+        was_visible = self.ui.visible
+        self.working = True
+        self._set_typing_visual(False)
+        self._ui("set_status", "thinking")
+        try:
+            reply = self.engine.submit_text(text)
+        except Exception:
+            log.exception("Keyboard text request failed")
+            self._ui("set_status", "error")
+            self._ui("set_reply", self._line("unexpected_error", "刚才出了点小差错，再试一次试试。"))
+            self._go_idle()
+            return
+        finally:
+            self.working = False
+            self._end_steer_watch()
+        if not was_visible:
+            self._ui("show")
+        self._ui("set_last_user", text)
+        self._record_transcript("user", text)
+        if not reply.text:
+            reply.text = self._line("empty_reply", "好的。")
+        self._record_token_usage(getattr(reply, "usage", None))
+        log.info("Typed request: %d chars -> mode=%s used_llm=%s", len(text), self.engine.mode, reply.used_llm)
+        self._speak_result(reply)
+
     # ------------------------------ utterances ------------------------------
     def _on_utterance(self, text: str) -> None:
         if not self.listening:
@@ -598,6 +690,7 @@ class Controller:
         was_visible = self.ui.visible
         self.listening = False
         self.listen_reason = None
+        self._release_listen_volume()
         if self.listener is not None:
             self.listener.disable()
         text = (text or "").strip()
@@ -647,7 +740,11 @@ class Controller:
         self._ui("set_reply", reply.text)
         self._record_transcript("assistant", reply.text)
         self._ui("set_status", "speaking")
+        # Optional UI capability: only a real final answer becomes copyable.
+        if callable(getattr(self.ui, "mark_reply_final", None)):
+            self._ui("mark_reply_final")
         if not self.mute:
+            self._release_listen_volume()
             ok = self.speaker.speak(reply.text)
             log.info(
                 "Spoke reply persona=%s voice=%s engine=%s ok=%s",
@@ -674,6 +771,7 @@ class Controller:
             return
         self.listening = False
         self.listen_reason = None
+        self._release_listen_volume()
         self.engine.cancel()
         self.busy = True
         msg = message or self._line("listener_error", "我刚才没听清，可以再说一遍吗？")
@@ -711,6 +809,7 @@ class Controller:
     def _speak_system(self, msg: str) -> None:
         log.info("System message: %s", msg)
         self.busy = True
+        self._release_listen_volume()
         self._ui("set_reply", msg)
         self._record_transcript("notice", msg)
         self._ui("set_status", "speaking")
@@ -830,6 +929,7 @@ def _start_tray(ui: AssistantUI, controller: Controller, on_quit: Callable[[], N
             pystray.MenuItem("Token 用量", action(lambda: ui.schedule(ui.open_token_usage))),
             pystray.MenuItem("切换悬浮球 / 完整面板", action(lambda: ui.schedule(ui.toggle_compact))),
             pystray.MenuItem("开始说话 / 停止任务", action(lambda: ui.schedule(controller.request_button))),
+            pystray.MenuItem("键盘输入…", action(lambda: ui.schedule(ui.open_composer))),
             pystray.MenuItem("暂停 / 恢复语音唤醒", action(lambda: ui.schedule(controller.submit, "toggle_wake"))),
             pystray.MenuItem("隐藏到后台", action(lambda: ui.schedule(controller.submit, "hide"))),
             pystray.Menu.SEPARATOR,
@@ -880,8 +980,12 @@ def main(argv: list[str] | None = None) -> int:
                  token_ledger.cumulative.total_tokens, token_ledger.turns,
                  token_ledger.imported.get("sessions", 0))
         ui = AssistantUI(cfg, on_speak=lambda cmd: None, on_toggle_wake=lambda: None, on_hide=lambda: None,
-                         token_ledger=token_ledger)
-        controller = Controller(cfg, ui, tools, llm, speaker, mute=args.mute)
+                         token_ledger=token_ledger, on_text=lambda text: None,
+                         on_compose_open=lambda: None, on_compose_close=lambda: None)
+        listen_ducker = ListenVolumeDucker.from_config(cfg)
+        log.info("Listening volume duck: enabled=%s ratio=%.0f%% floor=%.0f%%",
+                 listen_ducker.enabled, listen_ducker.factor * 100, listen_ducker.floor * 100)
+        controller = Controller(cfg, ui, tools, llm, speaker, mute=args.mute, listen_ducker=listen_ducker)
         # Wire UI buttons now that the controller exists.
         def on_speak(cmd: str) -> None:
             if cmd == "cancel":
@@ -896,6 +1000,9 @@ def main(argv: list[str] | None = None) -> int:
         ui.on_toggle_wake = lambda: controller.submit("toggle_wake")
         ui.on_hide = lambda: controller.submit("hide")
         ui.on_voice = lambda preset: controller.submit("voice", preset)
+        ui.on_text = lambda text: controller.submit("text", text)
+        ui.on_compose_open = lambda: controller.submit("typing", True)
+        ui.on_compose_close = lambda: controller.submit("typing", False)
 
         if not args.no_mic:
             try:
@@ -912,6 +1019,9 @@ def main(argv: list[str] | None = None) -> int:
                 log.exception("Voice input unavailable: %s", exc)
                 listener = None
                 controller.mic_error = persona_line(speaker.voice_preset(), "mic_error", "麦克风或语音识别没有准备好，语音暂时不可用。请检查麦克风后重启。")
+        else:
+            # A debug/UI-only run must not quietly alter the user's playback level.
+            controller.listen_ducker.close()
         controller.attach_listener(listener)
         controller.start()
         controller.begin()
@@ -929,6 +1039,10 @@ def main(argv: list[str] | None = None) -> int:
             closing["done"] = True
             try:
                 controller.stop()
+            except Exception:
+                pass
+            try:
+                controller.listen_ducker.close()
             except Exception:
                 pass
             for h in hotkeys:

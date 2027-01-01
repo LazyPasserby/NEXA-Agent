@@ -32,6 +32,11 @@
   },
   "listen_timeout_sec": 12,
   "confirm_timeout_sec": 30,
+  "listen_duck": {
+    "enabled": true,
+    "factor": 0.7,
+    "floor": 0.08
+  },
   "tts": {
     "engine": "edge",
     "voice": "zh-CN-XiaoyiNeural",

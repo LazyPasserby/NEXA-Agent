@@ -169,6 +169,41 @@ class PersonaRoutingTests(unittest.TestCase):
                 self.assertEqual(hit.wake_only, wake_only)
         self.assertIsNone(matcher.match("猫咪，打开记事本"))
         self.assertIsNone(matcher.match("猫头鹰，打开记事本"))
+
+    def test_long_sound_variants_wake_and_leave_the_whole_command_intact(self):
+        matcher = WakeMatcher({"maohe": ["猫河", "猫河同学"]})
+        for text, matched, remainder in (
+            ("猫河同学", "猫河同学", ""),
+            ("猫河同学，打开记事本", "猫河同学", "打开记事本"),
+            ("猫和同学", "猫和同学", ""),
+            ("毛河同学，帮我打开记事本", "毛河同学", "帮我打开记事本"),
+            ("猫盒同学，现在几点", "猫盒同学", "现在几点"),
+        ):
+            with self.subTest(text=text):
+                hit = matcher.match(text)
+                self.assertIsNotNone(hit)
+                self.assertEqual((hit.wake, hit.matched, hit.remainder), ("maohe", matched, remainder))
+                self.assertEqual(hit.wake_only, not remainder)
+        # Longer same-sound aliases are consumed as a unit; the rest is left
+        # for the engine, not interpreted as a wake-word change by the matcher.
+        ambiguous = matcher.match("猫和同学见面")
+        self.assertEqual((ambiguous.matched, ambiguous.remainder), ("猫和同学", "见面"))
+        self.assertEqual(matcher.match("猫河同学你好").wake_only, True)
+        self.assertEqual(matcher.match("毛河，帮我打开记事本").remainder, "帮我打开记事本")
+        self.assertIsNone(matcher.match("同学，猫河"))
+
+    def test_variants_follow_configured_aliases_without_overriding_other_voices(self):
+        custom = WakeMatcher({"maohe": ["猫河"]})
+        # Pinyin fuzzy 猫和 is independent of the configured long alias.
+        self.assertEqual(custom.match("猫和，打开记事本").remainder, "打开记事本")
+        self.assertNotIn("猫和同学", custom.explicit)
+        conflict = WakeMatcher({"maohe": ["猫河", "猫河同学"], "miku": ["猫和同学"]})
+        self.assertEqual(conflict.match("猫和同学，帮我打开记事本").wake, "miku")
+
+    def test_wake_display_lists_student_alias(self):
+        from personas import WAKE_DISPLAY
+        self.assertIn("猫河同学", WAKE_DISPLAY)
+        self.assertIn("猫河", WAKE_DISPLAY)
         self.assertEqual(normalize_persona("猫河"), "maohe")
 
 

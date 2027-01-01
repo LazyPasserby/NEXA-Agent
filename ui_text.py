@@ -77,7 +77,10 @@ def render_text_layer(width: int, height: int, specs: Iterable[TextSpec]) -> Ima
             continue
         font = load_font(spec.px, spec.weight)
         fill = _fill_rgba(spec.fill)
-        if spec.anchor == "center" and chr(10) not in text:
+        if spec.anchor == "e" and chr(10) not in text:
+            right = font.getbbox(text)[2]
+            draw.text((spec.x - right, spec.y), text, font=font, fill=fill)
+        elif spec.anchor == "center" and chr(10) not in text:
             # Tk 的 center 是墨迹包围盒居中；用 bbox 复刻，避免字形上下偏。
             try:
                 box = font.getbbox(text)

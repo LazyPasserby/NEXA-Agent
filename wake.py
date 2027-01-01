@@ -32,6 +32,10 @@ _PINYIN_TARGETS = [
     # such as 毛河/猫和, but no syllable-level substitutions (max_total=0).
     ("maohe", ["mao", "he"], 0),
 ]
+_ASR_VARIANTS = {
+    "猫河同学": ("猫和同学", "毛河同学", "猫盒同学"),
+    "猫河": ("猫和", "毛河"),
+}
 
 
 @dataclass
@@ -91,7 +95,23 @@ class WakeMatcher:
             key = norm_for_match(word)
             if key and role:
                 explicit.setdefault(key, role)
-        self.explicit: dict[str, str] = dict(sorted(explicit.items(), key=lambda kv: len(kv[0]), reverse=True))
+        # Same-sound ASR variants of a long alias must wake the same voice AND
+        # consume 同学, not leave it in the command after a short 猫河 match.
+        for role, alias in pairs:
+            key = norm_for_match(alias)
+            if not key or not all(_is_han(c) for c in key):
+                continue
+            for variant in _ASR_VARIANTS.get(key, ()):
+                existing = explicit.get(variant)
+                if existing not in (None, role):
+                    continue  # another voice's explicit wake word always wins
+                syllables = lazy_pinyin(variant, style=Style.NORMAL)
+                if len(syllables) != len(key):
+                    continue
+                if syllables != lazy_pinyin(key, style=Style.NORMAL):
+                    continue
+                explicit.setdefault(variant, role)
+        self.explicit = dict(sorted(explicit.items(), key=lambda kv: len(kv[0]), reverse=True))
 
     def _strip_greeting(self, norm: str) -> str:
         changed = True

@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Tuple
 
 import numpy as np
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
 ROOT = Path(__file__).resolve().parent
 ASSETS = ROOT / "assets"
@@ -48,7 +48,7 @@ ORB_CY = 41.0
 ORB_RADIUS = 37.0
 ORB_PX = 140
 ORB_FRAMES = 24
-ORB_POS = (50, 74)                # HUD 中球帧左上角（逻辑），默认 1.2 倍下球心约 (130, 146)
+ORB_POS = (32, 70)                # v7: HUD 球帧的物理像素位置，外圈柔光与标题错开
 # 悬浮球（v6）：专用紧贴球体的小玻璃卡，不再复用 140px HUD 球帧；四周只留 5–6px。
 COMPACT_ORB_PX = 100               # 超采样后输出的球帧边长（px），球径约 94px
 COMPACT_ORB_RADIUS_RATIO = 0.47   # 相对帧边长；球内切留 3px 抗锯齿余量
@@ -61,10 +61,16 @@ KEY_HEX = "#010203"
 FONT_FAMILY = "Noto Sans SC"
 FONT_DISPLAY = "Bahnschrift"
 
-TOP_PILL = (334, 20, 414, 46)      # “悬浮球”
-HIDE_BOX = (423, 20, 447, 44)
-# 顶栏新增的“记录”入口：独立可复制窗口，不与透明 HUD 的文字层混用。
-TRANSCRIPT_BOX = (250, 20, 326, 46)      # 最小化
+# v7 的顶栏是四个等宽的文字胶囊，功能一眼可见，不再把“用量”藏在右键菜单里。
+TRANSCRIPT_BOX = (208, 20, 264, 46)      # 记录
+TOKEN_BOX = (268, 20, 324, 46)           # Token 用量
+TOP_PILL = (328, 20, 384, 46)            # 收成悬浮球
+HIDE_BOX = (388, 20, 444, 46)            # 隐藏到托盘
+# 对话卡片：独立的静读层，让“你 / NEXA”和长回复不再悬在背景上。
+REPLY_CARD = (22, 174, 446, 313)
+COPY_BOX = (302, 181, 369, 206)          # 复制最近一次完整回复
+TYPE_BOX = (374, 181, 438, 206)          # 打开键盘提问
+HERO_ORB_BOX = (28, 80, 160, 188)        # 点大球也能开始/停止，空白处照旧可拖
 BTN_SPEAK = (22, 322, 166, 354)    # 主按钮
 BTN_WAKE = (176, 322, 288, 354)    # 唤醒开关
 BTN_VOICE = (298, 322, 446, 354)   # 声线/人格切换
@@ -294,6 +300,24 @@ def orb_frame(persona: str = "miku", state: str = "standby", frame: int = 0,
     phase = (frame % max(1, frames)) / float(max(1, frames))
     arr = orb_array(persona, state, phase, compact)
     return Image.fromarray(arr, "RGB")
+
+
+def orb_frame_rgba(persona: str = "miku", state: str = "standby", frame: int = 0,
+                   frames: int = ORB_FRAMES, compact: bool = False) -> Image.Image:
+    """v7: Tk canvas frame with a real alpha channel (KEY pixels become fully transparent).
+
+    Drawing the RGB frame directly on the canvas showed its KEY background as a grey
+    rectangle over the shell on Windows Tk; only pixels outside the sphere are cleared.
+    """
+    phase = (frame % max(1, frames)) / float(max(1, frames))
+    arr = orb_array(persona, state, phase, compact)
+    key = np.array(KEY, dtype=np.uint8)
+    mask = np.all(arr == key, axis=2)
+    rgba = np.empty(arr.shape[:2] + (4,), dtype=np.uint8)
+    rgba[..., :3] = arr
+    rgba[mask, :3] = 0
+    rgba[..., 3] = np.where(mask, 0, 255).astype(np.uint8)
+    return Image.fromarray(rgba, "RGBA")
 
 
 def make_orb(canvas: int, radius: int, ss: int = 2) -> Image.Image:

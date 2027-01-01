@@ -256,7 +256,7 @@ PERSONAS: Dict[str, Persona] = {
 PERSONA_ORDER = tuple(PERSONAS.keys())
 PERSONA_LABELS = {key: persona.name for key, persona in PERSONAS.items()}
 PERSONA_SHORT = {key: persona.short for key, persona in PERSONAS.items()}
-WAKE_DISPLAY = "“初音未来”“洛天依”或“猫河”"
+WAKE_DISPLAY = "“初音未来”“洛天依”“猫河”或“猫河同学”"
 
 _LEGACY = {
     "mellow": "miku",
