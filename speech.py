@@ -217,7 +217,14 @@ class Qwen3ASR:
         stream = self.recognizer.create_stream()
         stream.accept_waveform(sample_rate, audio)
         self.recognizer.decode_stream(stream)
-        return (stream.result.text or "").strip()
+        text = (stream.result.text or "").strip()
+        if text and is_hotword_echo(text, self.hotwords):
+            # On noisy/music-heavy background audio Qwen3 sometimes echoes its
+            # hotword prompt (which contains wake words) instead of transcribing.
+            # That looks like a real wake phrase and would trigger cloud replies.
+            log.warning("Qwen3 echoed its hotword prompt; discarding transcript")
+            return ""
+        return text
 
 
 class HybridASR:
@@ -276,6 +283,36 @@ def build_hotwords(wake_words=(), app_names=(), extra=(), limit: int = 24) -> st
         if len(terms) >= limit:
             break
     return ",".join(terms)
+
+
+def _echo_norm(text: str) -> str:
+    return re.sub(r"[^0-9a-z\u4e00-\u9fff]+", "", str(text or "").lower())
+
+
+def is_hotword_echo(text: str, hotwords, min_hits: int = 4) -> bool:
+    """True when a transcript is just the ASR hotword prompt read back.
+
+    Genuine commands mention one or two names ("猫河，打开绝区零"), whereas a
+    prompt echo lists most of them in prompt order.  Require several distinct
+    non-contained hotwords covering the majority of the text."""
+    s = _echo_norm(text)
+    if not s:
+        return False
+    if isinstance(hotwords, (list, tuple)):
+        raw = list(hotwords)
+    else:
+        raw = re.split(r"[,，]", str(hotwords or ""))
+    terms: list[str] = []
+    for item in raw:
+        t = _echo_norm(item)
+        if t and t not in terms:
+            terms.append(t)
+    matched = [t for t in terms if t in s]
+    keys = [t for t in matched if not any(t != o and t in o for o in matched)]
+    if len(keys) < min_hits:
+        return False
+    covered = sum(len(t) for t in keys)
+    return covered >= int(len(s) * 0.6)
 
 
 _JUDGE_STRIP = " \t\r\n，,。.！!？?、：:；;…~～\"'“”‘’()（）《》【】[]"

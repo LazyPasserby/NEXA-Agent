@@ -402,5 +402,52 @@ class BuildAsrTests(unittest.TestCase):
         self.assertEqual(qcls.call_args.kwargs["hotwords"], "猫河,绝区零")
 
 
+FULL_HOTWORDS = "初音未来,初音,miku,洛天依,天依,luotianyi,猫河,猫河同学,豆包,雀魂,剪映,终末地,绝区零,明日方舟：终末地,微信,游戏加加"
+
+
+class EchoGuardTests(unittest.TestCase):
+    def test_full_prompt_echo_detected(self):
+        self.assertTrue(speech.is_hotword_echo(
+            "初音未来 初音 miku 洛天依 天依 luotianyi 猫河 猫河同学 豆包 雀魂 剪映 终末地 绝区零 明日方舟：终末地 微信 游戏加加。",
+            FULL_HOTWORDS,
+        ))
+
+    def test_real_commands_are_not_echo(self):
+        self.assertFalse(speech.is_hotword_echo("猫河，打开绝区零。", FULL_HOTWORDS))
+        self.assertFalse(speech.is_hotword_echo("猫河，打开明日方舟：终末地。", FULL_HOTWORDS))
+        self.assertFalse(speech.is_hotword_echo("猫河，打开微信，再打开剪映，然后打开豆包，最后打开绝区零。", FULL_HOTWORDS))
+
+    def test_short_and_empty_inputs_never_echo(self):
+        self.assertFalse(speech.is_hotword_echo("", FULL_HOTWORDS))
+        self.assertFalse(speech.is_hotword_echo("   ", FULL_HOTWORDS))
+        self.assertFalse(speech.is_hotword_echo("猫河 猫河 猫河 猫河", FULL_HOTWORDS))
+        self.assertFalse(speech.is_hotword_echo("猫河，打开绝区零。", ""))
+        self.assertFalse(speech.is_hotword_echo("随便说点什么", []))
+
+    def test_list_hotwords_supported_and_dedup(self):
+        self.assertTrue(speech.is_hotword_echo(
+            "猫河 豆包 雀魂 剪映 终末地 绝区零",
+            ["猫河", "豆包", "雀魂", "剪映", "终末地", "绝区零", "猫河"],
+        ))
+
+    def test_qwen3_discards_echoed_prompt(self):
+        fake = FakeSherpa()
+        with mock.patch.dict(sys.modules, {"sherpa_onnx": fake}):
+            asr = speech.Qwen3ASR(model_dir=Path("C:/models/qwen3_asr"), hotwords=FULL_HOTWORDS)
+        fake.stream.result.text = "初音未来 初音 miku 洛天依 天依 luotianyi 猫河 猫河同学 豆包 雀魂 剪映 终末地 绝区零 明日方舟：终末地 微信 游戏加加。"
+        self.assertEqual(asr.transcribe(np.zeros(4, dtype=np.float32)), "")
+        fake.stream.result.text = "猫河，打开绝区零。"
+        self.assertEqual(asr.transcribe(np.zeros(4, dtype=np.float32)), "猫河，打开绝区零。")
+
+    def test_hybrid_falls_back_to_fast_when_accurate_echo_is_dropped(self):
+        fake = FakeSherpa()
+        with mock.patch.dict(sys.modules, {"sherpa_onnx": fake}):
+            accurate = speech.Qwen3ASR(model_dir=Path("C:/models/qwen3_asr"), hotwords=FULL_HOTWORDS)
+        fake.stream.result.text = "初音未来 初音 miku 洛天依 天依 luotianyi 猫河 猫河同学 豆包 雀魂 剪映 终末地 绝区零 明日方舟：终末地 微信 游戏加加。"
+        fast = SimpleNamespace(transcribe=lambda audio, sr=16000: "背景视频里的声音")
+        hybrid = speech.HybridASR(fast, accurate, accept=lambda t: False)
+        self.assertEqual(hybrid.transcribe(np.zeros(4, dtype=np.float32)), "背景视频里的声音")
+
+
 if __name__ == "__main__":
     unittest.main()
