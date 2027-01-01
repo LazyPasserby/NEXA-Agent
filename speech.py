@@ -311,8 +311,15 @@ def is_hotword_echo(text: str, hotwords, min_hits: int = 4) -> bool:
     keys = [t for t in matched if not any(t != o and t in o for o in matched)]
     if len(keys) < min_hits:
         return False
+    # A prompt echo usually lists the hotwords in prompt order, possibly followed
+    # by hallucinated speech picked up from background audio/music.  Commands,
+    # by contrast, mention one or two names in whatever order the user chose.
+    positions = [s.find(t) for t in keys]
+    in_prompt_order = all(positions[i] < positions[i + 1] for i in range(len(positions) - 1))
+    if in_prompt_order:
+        return True
     covered = sum(len(t) for t in keys)
-    return covered >= int(len(s) * 0.6)
+    return len(keys) >= 6 and covered >= int(len(s) * 0.6)
 
 
 _JUDGE_STRIP = " \t\r\n，,。.！!？?、：:；;…~～\"'“”‘’()（）《》【】[]"

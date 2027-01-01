@@ -430,6 +430,12 @@ class EchoGuardTests(unittest.TestCase):
             ["猫河", "豆包", "雀魂", "剪映", "终末地", "绝区零", "猫河"],
         ))
 
+    def test_prompt_echo_with_hallucinated_background_speech_detected(self):
+        text = ("初音未来 初音 miku 洛天依 天依 luotianyi 猫河 猫河同学 豆包 雀魂 剪映 终末地 绝区零 "
+                "明日方舟：终末地 微信 游戏加加加。本来呢，一百十多个反对美国首都向改造，这些老百姓们组织这些委员出来讲两句，"
+                "把他们点名到。这么长时间，他们搞不起来。最后结果呢，这个美国政府，这个美国政府，他们全部都全打倒。最后然后")
+        self.assertTrue(speech.is_hotword_echo(text, FULL_HOTWORDS))
+
     def test_qwen3_discards_echoed_prompt(self):
         fake = FakeSherpa()
         with mock.patch.dict(sys.modules, {"sherpa_onnx": fake}):
