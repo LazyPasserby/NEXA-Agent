@@ -108,18 +108,24 @@ class ZoneLayoutTests(unittest.TestCase):
 
 class TokenSummaryTests(unittest.TestCase):
     def test_zero_or_missing_ledger_never_shows_fabricated_numbers(self):
-        self.assertEqual(token_summary(None), "Token")
-        self.assertEqual(token_summary(TokenLedger()), "Token")
-        self.assertEqual(token_summary(object()), "Token")
+        self.assertEqual(token_summary(None), "用量")
+        self.assertEqual(token_summary(TokenLedger()), "用量")
+        self.assertEqual(token_summary(object()), "用量")
 
     def test_readable_compaction_from_real_ledger(self):
-        cases = [(999, "999"), (1000, "1K"), (1500, "1.5K"), (999_999, "1M"), (28_725_351, "28.7M"), (2_900_000_000, "2.9G")]
+        cases = [(999, "用量 999"), (1000, "用量 1K"), (1500, "用量 1.5K"), (999_999, "用量 1M"), (28_725_351, "用量 28.7M"), (2_900_000_000, "用量 2.9G")]
         for n, expect in cases:
             with self.subTest(n=n):
                 ledger = TokenLedger()
                 ledger.cumulative = TokenUsage(0, 0, 0, 0, n)
                 self.assertEqual(token_summary(ledger), expect)
-                self.assertLess(load_font(15, "bold").getlength(expect), 56 * 0.9)
+                # 胶囊宽：最大文字「用量 999.9M」在最大档（1.6 → px 20）也要装得下。
+                self.assertLess(load_font(20, "bold").getlength(expect), (TOKEN_BOX[2] - TOKEN_BOX[0] - 2 * 8.5) * 1.6)
+        # 最长的一种：999.9M 不得超出胶囊内宽。
+        ledger = TokenLedger()
+        ledger.cumulative = TokenUsage(0, 0, 0, 0, 999_400_000)
+        self.assertEqual(token_summary(ledger), "用量 999.4M")
+        self.assertLess(load_font(20, "bold").getlength("用量 999.4M"), (TOKEN_BOX[2] - TOKEN_BOX[0] - 2 * 8.5) * 1.6)
 
     def test_ui_token_pill_reads_ledger_and_updates_on_new_usage(self):
         ledger = TokenLedger()
@@ -128,9 +134,9 @@ class TokenSummaryTests(unittest.TestCase):
         self.addCleanup(ui.destroy)
         spec = type("S", (), {"text": "Token"})()
         # Purely textual check: the pill text is derived from the ledger, not a constant.
-        self.assertEqual(token_summary(ledger), "Token")
+        self.assertEqual(token_summary(ledger), "用量")
         ledger.cumulative = TokenUsage(1, 0, 0, 0, 123456)
-        self.assertEqual(token_summary(ledger), "123.5K")
+        self.assertEqual(token_summary(ledger), "用量 123.5K")
 
 
 class SkinTests(unittest.TestCase):
@@ -558,11 +564,97 @@ class StudioTkTests(unittest.TestCase):
 
     def test_token_pill_updates_from_real_ledger(self):
         ui = self._make_ui()
-        self.assertEqual(ui._text_specs[ui.token_id].text, "Token")
+        self.assertEqual(ui._text_specs[ui.token_id].text, "用量")
         usage = TokenUsage(10, 5, 100, 1, 116)
         ui.record_token_usage(usage)
-        self.assertEqual(ui._text_specs[ui.token_id].text, "116")
+        self.assertEqual(ui._text_specs[ui.token_id].text, "用量 116")
         self.assertEqual(ui._token_ledger.cumulative.total_tokens, 116)
+
+    # ---------------- adaptive card / icon layout (Studio v7.1) ----------------
+    def test_card_grows_and_shrinks_with_reply_lines(self):
+        from ui_layout import reply_card_rect, reply_meta_y
+        ui = self._make_ui()
+        ui.set_last_user("你好")
+        rects = []
+        for text in ("一行。", "第一行\n第二行", "第一行\n第二行\n第三行", "又是\n短短两行"):
+            ui.set_reply(text)
+            ui.root.update()
+            n = ui._reply_line_count()
+            self.assertIn(n, (1, 2, 3))
+            rects.append((n, ui._skin_key, reply_card_rect(n)))
+            ul = ui._text_specs[ui.user_label_id].y / ui.s
+            uu = ui._text_specs[ui.user_id].y / ui.s
+            self.assertAlmostEqual(ul, reply_meta_y(n), delta=0.6)
+            self.assertAlmostEqual(uu, reply_meta_y(n) + 0.5, delta=0.6)
+            self.assertLess(ul + 16, reply_card_rect(n)[3])
+            self.assertGreater(ul, reply_card_rect(n)[1] + 40)
+        keys = [r[1] for r in rects]
+        self.assertEqual(keys[0][2], 1)
+        self.assertEqual(keys[1][2], 2)
+        self.assertEqual(keys[2][2], 3)
+        self.assertEqual(keys[3][2], 2)
+        self.assertEqual(keys[1], keys[3])
+        self.assertLess(rects[0][2][3], rects[1][2][3])
+        self.assertLess(rects[1][2][3], rects[2][2][3])
+
+    def test_one_line_card_is_not_a_fixed_tall_box(self):
+        from ui_layout import reply_card_rect
+        one = reply_card_rect(1)
+        full = reply_card_rect(REPLY_MAX_LINES)
+        self.assertLess(one[3], full[3] - 30)
+        self.assertLess(full[3] + 8, 322)
+
+    def test_icon_and_label_do_not_overlap_in_copy_and_type_buttons(self):
+        from ui_layout import COPY_ICON_BOX, TYPE_ICON_BOX, COPY_TEXT_X, TYPE_TEXT_X
+        for scale in (1.2, 1.4, 1.6):
+            px = max(1, int(round(11.0 * scale)))
+            font = load_font(px, "bold")
+            for cx, label, icon in ((COPY_TEXT_X, "复制", COPY_ICON_BOX), (TYPE_TEXT_X, "输入", TYPE_ICON_BOX)):
+                b = font.getbbox(label)
+                centre = (b[0] + b[2]) / 2.0
+                x0 = cx + (b[0] - centre) / scale
+                x1 = cx + (b[2] - centre) / scale
+                self.assertGreaterEqual(x0, icon[2] + 4.0, (scale, label))
+                self.assertLessEqual(x1, cx + 14.0)
+
+    def test_nav_pill_text_fits_its_capsule_at_every_scale(self):
+        labels = (("history", TRANSCRIPT_BOX, "记录"), ("token", TOKEN_BOX, "用量"), ("token", TOKEN_BOX, "用量 999.4M"),
+                  ("compact", TOP_PILL, "悬浮球"), ("hide", HIDE_BOX, "隐藏"))
+        for scale in (1.2, 1.4, 1.6):
+            px = max(1, int(round(12.5 * scale)))
+            font = load_font(px, "bold")
+            for name, box, text in labels:
+                width_logical = font.getlength(text) / scale
+                self.assertLessEqual(width_logical, box[2] - box[0] - 12.0, (scale, name, text))
+                centre = (box[0] + box[2]) / 2.0
+                self.assertGreater(centre - width_logical / 2, box[0] + 4, (scale, name, text))
+                self.assertLess(centre + width_logical / 2, box[2] - 4, (scale, name, text))
+
+    def test_shell_chrome_accepts_a_smaller_card_rect(self):
+        from ui_layout import reply_card_rect
+        w, h = hud_size(1.2)
+        small = shell_chrome("maohe", 1.2, reply_card=reply_card_rect(1))
+        full = shell_chrome("maohe", 1.2, reply_card=reply_card_rect(3))
+        self.assertEqual(small.size, (w, h))
+        sx = int(234 * 1.2)
+        y_small = int((reply_card_rect(1)[3] + 10) * 1.2)
+        y_tall = int((reply_card_rect(3)[3] - 6) * 1.2)
+        self.assertNotEqual(small.getpixel((sx, y_small)), (1, 2, 3))
+        self.assertNotEqual(full.getpixel((sx, y_tall)), (1, 2, 3))
+        self.assertNotEqual(small.getpixel((sx, y_small)), full.getpixel((sx, y_tall)))
+
+    def test_hint_sits_clear_of_card_top_at_every_scale(self):
+        from ui_layout import HINT_Y, CARD_TOP
+        for scale in (1.2, 1.4, 1.6):
+            px = max(1, int(round(15.5 * scale)))
+            font = load_font(px, "normal")
+            lh = max(1, int(round(px * 1.30)))
+            b = font.getbbox("我先歇一会儿。")
+            first_bottom = HINT_Y + b[3] / scale
+            second_bottom = HINT_Y + (lh + b[3]) / scale
+            self.assertLess(first_bottom, second_bottom)
+            self.assertLessEqual(second_bottom, CARD_TOP - 8.0, scale)
+
 
 
 if __name__ == "__main__":

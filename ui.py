@@ -39,7 +39,10 @@ from ui_assets import (
 )
 from ui_text import LayeredTextOverlay, TextSpec, render_text_layer
 from ui_stage import ACCENTS as THEME_ACCENTS, shell_chrome
-from ui_layout import CARD_X, CARD_RIGHT, CARD_LABEL_TY, CARD_LABEL_CY, CARD_BODY_Y, CARD_META_TY, CARD_USER_Y, CARD_TEXT_WIDTH, HINTS_EXTRA, REPLY_MAX_LINES, token_summary
+from ui_layout import (
+    CARD_X, CARD_RIGHT, CARD_LABEL_TY, CARD_LABEL_CY, CARD_BODY_Y, CARD_META_TY, CARD_USER_Y, CARD_TEXT_WIDTH,
+    HINTS_EXTRA, REPLY_MAX_LINES, HINT_Y, COPY_TEXT_X, TYPE_TEXT_X, reply_card_rect, reply_meta_y, token_summary,
+)
 
 log = logging.getLogger("kurisu.ui")
 INK_HEX = "#1D1D1F"
@@ -386,16 +389,17 @@ class AssistantUI:
         self.token_id = self._text(*mid(TOKEN_BOX), token_summary(getattr(self, "_token_ledger", None)), self.f_pill, "#3A3A3C", anchor="center")
         self.pill_id = self._text(*mid(TOP_PILL), "悬浮球", self.f_pill, "#3A3A3C", anchor="center")
         self.eyebrow_id = self._text(164, 52, p.eyebrow, self.f_eyebrow, ink)
-        self.title_id = self._text(162, 71, TITLES["standby"], self.f_title, INK)
-        self.hint_id = self._text(165, 131, "", self.f_hint, "#444448")
+        self.title_id = self._text(162, 69, TITLES["standby"], self.f_title, INK)
+        self.hint_id = self._text(165, HINT_Y, "", self.f_hint, "#444448")
         # Conversation card: answer first, small meta row and a subdued previous utterance below.
         self.reply_label_id = self._text(CARD_X, CARD_LABEL_TY, p.name, self.f_tag_bold, ink)
         self.card_meta_id = self._text(CARD_X + 65, CARD_LABEL_TY + 0.5, "", self.f_cardmeta, "#77777C")
         self.reply_id = self._text(CARD_X, CARD_BODY_Y, "", self.f_reply, INK)
         self.user_label_id = self._text(CARD_X, CARD_META_TY, "你说", self.f_cardmeta, "#77777C")
         self.user_id = self._text(CARD_RIGHT, CARD_META_TY + 0.5, "", self.f_user, "#5E5E63", anchor="e")
-        self.copy_id = self._text(329, CARD_LABEL_CY, "复制", self.f_mini, "#55555C", anchor="center")
-        self.type_id = self._text(399, CARD_LABEL_CY, "输入", self.f_mini, "#55555C", anchor="center")
+        # 图标在左、文字在右，各自居中在自己的小格子里，互不压叠。
+        self.copy_id = self._text(COPY_TEXT_X, CARD_LABEL_CY, "复制", self.f_mini, "#55555C", anchor="center")
+        self.type_id = self._text(TYPE_TEXT_X, CARD_LABEL_CY, "输入", self.f_mini, "#55555C", anchor="center")
         self.btn_speak_id = self._text(*mid(BTN_SPEAK), "开始说话", self.f_btn, "#FFFFFF", anchor="center")
         self.btn_wake_id = self._text(*mid(BTN_WAKE), "暂停唤醒", self.f_smallbtn, INK, anchor="center")
         self.voice_id = self._text(371, (BTN_VOICE[1] + BTN_VOICE[3]) / 2.0, p.name, self.f_voice, INK, anchor="center")
@@ -520,20 +524,35 @@ class AssistantUI:
         self._apply_skin()
         self._render_status()
 
+    def _reply_line_count(self) -> int:
+        """卡片正文当前占了几行（1..REPLY_MAX_LINES）；没有正文时按一行算。"""
+        spec = getattr(self, "_text_specs", {}).get(getattr(self, "reply_id", ""))
+        if spec is None:
+            return 1
+        n = str(spec.text or "").count(chr(10)) + 1
+        return max(1, min(REPLY_MAX_LINES, n))
+
     def _apply_skin(self) -> None:
-        """Repaint the transparent canvas chrome only when the visual tint changes."""
+        """Repaint the transparent canvas chrome only when tint, scale or card height changes."""
+        if getattr(self, "canvas", None) is None:
+            return
         preset = getattr(self, "_accent", None) or self.persona
         if preset not in THEME_ACCENTS:
             preset = "maohe"
-        key = (preset, self.hud_scale)
-        if getattr(self, "_skin_key", None) == key or getattr(self, "canvas", None) is None:
+        lines = self._reply_line_count()
+        key = (preset, self.hud_scale, lines)
+        if getattr(self, "_skin_key", None) == key:
             return
-        img = self._skin_cache.get(key)
+        cache = getattr(self, "_skin_cache", None)
+        if cache is None:
+            cache = self._skin_cache = {}
+        img = cache.get(key)
         if img is None:
-            img = ImageTk.PhotoImage(image=shell_chrome(preset, self.hud_scale), master=self.root)
-            self._skin_cache[key] = img
-            if len(self._skin_cache) > 9:
-                self._skin_cache.pop(next(iter(self._skin_cache)))
+            img = ImageTk.PhotoImage(
+                image=shell_chrome(preset, self.hud_scale, reply_card=reply_card_rect(lines)), master=self.root)
+            cache[key] = img
+            while len(cache) > 12:
+                cache.pop(next(iter(cache)))
         self._skin_key = key
         self.canvas.itemconfigure(self.bg_id, image=img)
 
@@ -543,15 +562,23 @@ class AssistantUI:
             return
         if getattr(self, "_feedback", ""):
             self._set_text(meta, "", redraw=False)
-            return
-        text = str(getattr(self, "_reply_text", "") or "")
-        plain = " ".join(text.split())
-        if not plain or not getattr(self, "_has_reply", False):
-            self._set_text(meta, "", redraw=False)
-        elif getattr(self, "_reply_final", False) and getattr(self, "_trunc", False):
-            self._set_text(meta, "已截短 · 完整原文看「记录」", redraw=False)
         else:
-            self._set_text(meta, "", redraw=False)
+            text = str(getattr(self, "_reply_text", "") or "")
+            plain = " ".join(text.split())
+            if not plain or not getattr(self, "_has_reply", False):
+                self._set_text(meta, "", redraw=False)
+            elif getattr(self, "_reply_final", False) and getattr(self, "_trunc", False):
+                self._set_text(meta, "已截短 · 完整原文看「记录」", redraw=False)
+            else:
+                self._set_text(meta, "", redraw=False)
+        # 卡片跟着正文行数伸缩：移动「你说 …」这一行，再换一张对应高度的底图。
+        meta_y = reply_meta_y(self._reply_line_count()) * self.s
+        for key, dy in ((getattr(self, "user_label_id", ""), 0.0), (getattr(self, "user_id", ""), 0.5)):
+            spec = getattr(self, "_text_specs", {}).get(key)
+            if spec is not None:
+                spec.y = int(round(meta_y + dy * self.s))
+        if getattr(self, "canvas", None) is not None:
+            self._apply_skin()
 
     def _hint(self, p, st: str) -> str:
         if getattr(self, "_typing", False) and st in ("standby", "paused", "error"):
@@ -714,7 +741,7 @@ class AssistantUI:
         """Show text on the card. Any new text is not a finished reply until set_status("speaking").
 
         The full original stays in _reply_text for copy/transcript; the card only shows a
-        wrapped preview of at most REPLY_MAX_LINES lines.
+        wrapped preview of at most REPLY_MAX_LINES lines and grows/shrinks to fit it.
         """
         self._reply_text = str(text or "")
         self._reply_final = False
