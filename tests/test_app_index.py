@@ -45,6 +45,28 @@ class MatchScoreTests(unittest.TestCase):
         self.assertLess(match_score("完全无关", "微信"), 0.5)
         self.assertLess(match_score("xyz", "Steam"), 0.5)
 
+    def test_mixed_ascii_chinese_keeps_letters(self):
+        # QQ音乐 must not collapse to "音乐" nor let "QQ" swallow it.
+        self.assertEqual(match_score("QQ音乐", "QQ音乐"), 1.0)
+        self.assertGreaterEqual(match_score("qq音乐", "QQMusic"), 0.5)
+        self.assertLess(match_score("QQ音乐", "QQ"), 0.5)
+        self.assertEqual(pinyin_flat("QQ音乐"), "qqyinyue")
+        self.assertEqual(pinyin_flat("B站"), "bzhan")
+
+    def test_short_query_is_prefix_only(self):
+        self.assertEqual(match_score("B站", "哔哩哔哩"), 0.0)
+        self.assertLess(match_score("B站", "王者荣耀"), 0.5)
+
+    def test_ascii_prefix_and_contained_keys(self):
+        self.assertGreaterEqual(match_score("qq", "QQMusic"), 0.85)
+        # "VS Code" shortcut resolves via its target stem Code.exe
+        self.assertGreaterEqual(match_score("vscode", "Code"), 0.5)
+        self.assertGreaterEqual(match_score("music", "CloudMusic"), 0.8)
+
+    def test_digit_reading_matches_pinyin(self):
+        # "绝区0" spoken as "绝区零"
+        self.assertGreaterEqual(match_score("绝区0", "绝区零"), 0.9)
+
 
 class AppIndexTests(unittest.TestCase):
     def test_find_prefers_executable_over_stub(self):
@@ -84,6 +106,100 @@ class AppIndexTests(unittest.TestCase):
             real.write_text("@echo off\r\npython app.py\r\n", encoding="gbk")
             self.assertTrue(_is_stub_batch(str(stub)))
             self.assertFalse(_is_stub_batch(str(real)))
+
+
+class BuiltinAliasTests(unittest.TestCase):
+    def test_alias_only_attaches_to_real_exe(self):
+        names = app_index._builtin_names("Doubao")
+        self.assertIn("豆包", names)
+        self.assertEqual(app_index._builtin_names("Doubao_proxy"), [])
+        self.assertEqual(app_index._builtin_names("DoubaoLinkRouter"), [])
+        self.assertEqual(app_index._builtin_names("Doubao_browser_proxy"), [])
+        self.assertEqual(app_index._builtin_names("Doubao_update"), [])
+        self.assertIn("雀魂", app_index._builtin_names("Jantama_MahjongSoul"))
+        self.assertIn("绝区零", app_index._builtin_names("ZenlessZoneZero"))
+        self.assertEqual(app_index._builtin_names("QQ"), [])
+
+    def test_alias_entries_carry_name_and_target(self):
+        base = [AppEntry(name="Doubao", path=r"E:\Doubao\Doubao.exe", target=r"E:\Doubao\Doubao.exe", kind="exe", source="portable", weight=0.9),
+                AppEntry(name="Doubao_proxy", path=r"E:\Doubao\app\Doubao_proxy.exe", target=r"E:\Doubao\app\Doubao_proxy.exe", kind="exe", source="portable", weight=0.9)]
+        alias = AppIndex._builtin_alias_entries(base)
+        self.assertEqual([e.name for e in alias], ["豆包"])
+        self.assertEqual(alias[0].source, "builtin")
+        self.assertEqual(alias[0].target, base[0].target)
+
+
+class PortableScanTests(unittest.TestCase):
+    def _make_exe(self, path):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"MZ" + b"\x00" * 40000)
+        return path
+
+    def test_portable_scan_collects_apps_and_skips_junk(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            good = self._make_exe(root / "Tool" / "GamePP" / "GamePP.exe")
+            self._make_exe(root / "Tool" / "GamePP" / "updater.exe")
+            self._make_exe(root / "Tool" / "GamePP" / "ffmpeg.exe")
+            self._make_exe(root / "Tool" / "GamePP" / "tiny.exe")
+            (root / "Tool" / "GamePP" / "tiny.exe").write_bytes(b"MZ")
+            # installer in a download folder and versioned installer name
+            self._make_exe(root / "下载" / "SomeApp_Setup.exe")
+            self._make_exe(root / "Tool" / "NeteaseCloudMusic_Music_official_2.10.11.201538_32.exe")
+            # updater/backup copy dir
+            self._make_exe(root / "Doubao_update" / "Doubao.exe")
+            self._make_exe(root / "Doubao" / "Doubao.exe")
+            idx = AppIndex(alias_path=root / "aliases.json", portable_roots=[root])
+            entries = idx._scan_portable()
+            targets = {Path(e.path) for e in entries}
+            self.assertIn(good, targets)
+            self.assertIn(root / "Doubao" / "Doubao.exe", targets)
+            self.assertNotIn(root / "Doubao_update" / "Doubao.exe", targets)
+            self.assertNotIn(root / "Tool" / "GamePP" / "updater.exe", targets)
+            self.assertNotIn(root / "Tool" / "GamePP" / "ffmpeg.exe", targets)
+            self.assertNotIn(root / "下载" / "SomeApp_Setup.exe", targets)
+            self.assertNotIn(root / "Tool" / "NeteaseCloudMusic_Music_official_2.10.11.201538_32.exe", targets)
+
+    def test_steam_library_picks_best_exe(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            common = root / "Steam" / "steamapps" / "common"
+            game = self._make_exe(common / "ZenlessZoneZero" / "ZenlessZoneZero.exe")
+            self._make_exe(common / "ZenlessZoneZero" / "Tools" / "CrashReporter.exe")
+            self._make_exe(common / "ZenlessZoneZero" / "launcher_helper.exe")
+            idx = AppIndex(alias_path=root / "aliases.json", portable_roots=[root])
+            entries = idx._scan_portable()
+            steam = [e for e in entries if e.source == "steam"]
+            self.assertEqual([Path(e.path) for e in steam], [game])
+
+    def test_cache_roundtrip_and_version(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._make_exe(root / "App" / "GamePP.exe")
+            cache = root / "cache.json"
+            idx = AppIndex(alias_path=root / "aliases.json", cache_path=cache, portable_roots=[root])
+            idx.build(force=True)
+            built = list(idx.entries)
+            self.assertTrue(built)
+            self.assertTrue(cache.exists())
+            # A fresh instance loads the cached entries without rescanning.
+            idx2 = AppIndex(alias_path=root / "aliases.json", cache_path=cache, portable_roots=[root])
+            with mock.patch.object(AppIndex, "_scan_portable", side_effect=AssertionError("should load from cache")):
+                idx2.build()
+            self.assertEqual([(e.name, e.path) for e in idx2.entries], [(e.name, e.path) for e in built])
+            # Wrong version => old cache ignored.
+            import json
+            payload = json.loads(cache.read_text(encoding="utf-8"))
+            payload["version"] = 0
+            cache.write_text(json.dumps(payload), encoding="utf-8")
+            idx3 = AppIndex(alias_path=root / "aliases.json", cache_path=cache, portable_roots=[root])
+            self.assertFalse(idx3._load_cache())
+            # Expired => ignored too.
+            payload["version"] = idx.CACHE_VERSION
+            payload["built_at"] = time.time() - 10 * 86400
+            cache.write_text(json.dumps(payload), encoding="utf-8")
+            idx4 = AppIndex(alias_path=root / "aliases.json", cache_path=cache, cache_ttl=3600)
+            self.assertFalse(idx4._load_cache())
 
 
 class OpenAppIntegrationTests(unittest.TestCase):

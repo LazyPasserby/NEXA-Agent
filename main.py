@@ -10,6 +10,7 @@ import argparse
 import ctypes
 import logging
 import queue
+import re
 import sys
 import threading
 import time
@@ -27,6 +28,82 @@ from tools import ToolRegistry
 from ui import AssistantUI
 
 log = logging.getLogger("kurisu.main")
+
+
+_MANUAL_REASONS = ("manual", "followup", "continuation", "confirm", "steer_command")
+
+
+def _build_asr(cfg: dict, controller: "Controller", speaker: Speaker):
+    """Create the recognizer chain: SenseVoice fast path + optional Qwen3 refine.
+
+    cfg["asr"]["engine"] = "auto" (default: Qwen3 when its model is present),
+    "qwen3" (same, with a warning if the model is missing) or "sensevoice".
+    """
+    acfg = cfg.get("asr") if isinstance(cfg.get("asr"), dict) else {}
+    mode = str(acfg.get("engine", "auto") or "auto").strip().lower()
+    sense = SenseVoiceASR()
+    log.info("SenseVoice loaded in %.2fs", sense.load_seconds)
+    if mode in ("sensevoice", "sense", "off", "none"):
+        return sense
+    from speech import (
+        Qwen3ASR, HybridASR, QWEN3_DEFAULT_DIR, build_hotwords, build_accept_judge,
+        app_names_for_hotwords, qwen3_model_ready,
+    )
+    model_dir = acfg.get("qwen3_model") or QWEN3_DEFAULT_DIR
+    if not qwen3_model_ready(model_dir):
+        log.warning("Qwen3-ASR model not found at %s; using SenseVoice only", model_dir)
+        return sense
+    wake_cfg = cfg.get("wake_words") or {}
+    wake_terms: list[str] = []
+    if isinstance(wake_cfg, dict):
+        for words in wake_cfg.values():
+            if isinstance(words, (list, tuple)):
+                wake_terms.extend(str(w) for w in words)
+    elif isinstance(wake_cfg, (list, tuple)):
+        wake_terms.extend(str(w) for w in wake_cfg)
+    app_terms: list[str] = []
+    try:
+        import app_index
+        idx = app_index.get_index()
+        idx.build()
+        app_terms = app_names_for_hotwords(idx.entries, limit=int(acfg.get("app_hotwords", 8)))
+    except Exception:
+        log.warning("App index unavailable for hotwords", exc_info=True)
+    extra = acfg.get("hotwords") or ()
+    if isinstance(extra, str):
+        extra = [p for p in re.split(r"[,，]", extra) if p.strip()]
+    hot = build_hotwords(wake_terms, app_terms, extra, limit=int(acfg.get("hotword_limit", 16)))
+    try:
+        qwen = Qwen3ASR(model_dir=model_dir, num_threads=int(acfg.get("num_threads", 8)), hotwords=hot)
+    except Exception:
+        log.exception("Qwen3-ASR failed to load; using SenseVoice only")
+        return sense
+    log.info("Qwen3-ASR loaded in %.2fs (hotwords=%s)", qwen.load_seconds, hot)
+
+    def _is_manual() -> bool:
+        return bool(controller.listening and controller.listen_reason in _MANUAL_REASONS)
+
+    def _best_app(name: str) -> bool:
+        try:
+            from tools import APP_ALIASES
+            from app_index import clean_query
+            key = re.sub(r"\s+", "", name.lower())
+            if key in APP_ALIASES or clean_query(name) in APP_ALIASES:
+                return True
+        except Exception:
+            pass
+        try:
+            import app_index
+            return app_index.get_index().best(name) is not None
+        except Exception:
+            return False
+
+    from rules import local_parse
+    judge = build_accept_judge(
+        wake=controller.engine.wake, is_manual=_is_manual,
+        best_app=_best_app, local_parse=local_parse,
+    )
+    return HybridASR(sense, qwen, accept=judge)
 
 
 class Controller:
@@ -1030,7 +1107,7 @@ def main(argv: list[str] | None = None) -> int:
             ctypes.windll.user32.MessageBoxW(None, "NEXA Agent 已经在运行啦。\n看看屏幕右下角，或按 Ctrl+Alt+Space 叫她。", "NEXA Agent", 0x40)
             return 2
 
-    asr: SenseVoiceASR | None = None
+    asr = None
     listener: SpeechListener | None = None
     controller: Controller | None = None
     hotkeys: list = []
@@ -1066,8 +1143,7 @@ def main(argv: list[str] | None = None) -> int:
 
         if not args.no_mic:
             try:
-                asr = SenseVoiceASR()
-                log.info("SenseVoice loaded in %.2fs", asr.load_seconds)
+                asr = _build_asr(cfg, controller, speaker)
                 listener = SpeechListener(
                     cfg, asr,
                     on_utterance=controller._on_mic_utterance,

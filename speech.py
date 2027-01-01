@@ -177,18 +177,208 @@ class SenseVoiceASR:
         return (stream.result.text or "").strip()
 
 
+QWEN3_DEFAULT_DIR = ROOT / "models" / "qwen3_asr"
+
+
+def qwen3_model_ready(model_dir: Path | None = None) -> bool:
+    """True when all files needed by the Qwen3-ASR recognizer exist."""
+    d = Path(model_dir) if model_dir else QWEN3_DEFAULT_DIR
+    names = ("conv_frontend.onnx", "encoder.int8.onnx", "decoder.int8.onnx")
+    return all((d / n).is_file() for n in names) and (d / "tokenizer").exists()
+
+
+class Qwen3ASR:
+    """Qwen3-ASR 0.6B (int8) via sherpa-onnx. Slower than SenseVoice but much
+    more accurate on app / game names, especially when given hotwords."""
+
+    def __init__(self, model_dir: Path | None = None, num_threads: int = 8, hotwords: str | list[str] = ""):
+        import sherpa_onnx
+        d = Path(model_dir) if model_dir else QWEN3_DEFAULT_DIR
+        if isinstance(hotwords, (list, tuple)):
+            hotwords = ",".join(str(h).strip() for h in hotwords if str(h).strip())
+        t = time.time()
+        kwargs = dict(
+            conv_frontend=str(d / "conv_frontend.onnx"),
+            encoder=str(d / "encoder.int8.onnx"),
+            decoder=str(d / "decoder.int8.onnx"),
+            tokenizer=str(d / "tokenizer"),
+            num_threads=max(1, int(num_threads)),
+            provider="cpu",
+            max_total_len=1024,
+        )
+        if hotwords:
+            kwargs["hotwords"] = hotwords
+        self.recognizer = sherpa_onnx.OfflineRecognizer.from_qwen3_asr(**kwargs)
+        self.hotwords = hotwords
+        self.load_seconds = time.time() - t
+
+    def transcribe(self, audio: np.ndarray, sample_rate: int = 16000) -> str:
+        audio = np.ascontiguousarray(audio, dtype=np.float32)
+        stream = self.recognizer.create_stream()
+        stream.accept_waveform(sample_rate, audio)
+        self.recognizer.decode_stream(stream)
+        return (stream.result.text or "").strip()
+
+
+class HybridASR:
+    """Fast SenseVoice first; re-decode with Qwen3 only when the text is not trusted.
+
+    accept(text) decides whether the fast transcript is good enough.  If it
+    raises, or the accurate model fails, the fast text is still returned so a
+    microphone command never gets lost because of the refinement step.
+    """
+
+    def __init__(self, fast, accurate=None, accept=None):
+        self.fast = fast
+        self.accurate = accurate
+        self.accept = accept
+        self.last_used = "fast"
+        self.last_ms = 0
+        self.refined = 0
+
+    def transcribe(self, audio: np.ndarray, sample_rate: int = 16000) -> str:
+        t0 = time.time()
+        fast_text = self.fast.transcribe(audio, sample_rate)
+        self.last_used = "fast"
+        ok = False
+        if self.accurate is not None and self.accept is not None:
+            try:
+                ok = bool(self.accept(fast_text))
+            except Exception as exc:
+                log.warning("ASR accept check failed (%s); refining", exc)
+                ok = False
+        if ok or self.accurate is None:
+            self.last_ms = int((time.time() - t0) * 1000)
+            return fast_text
+        try:
+            text = (self.accurate.transcribe(audio, sample_rate) or "").strip()
+        except Exception as exc:
+            log.exception("Qwen3 refinement failed: %s", exc)
+            self.last_ms = int((time.time() - t0) * 1000)
+            return fast_text
+        if not text:
+            self.last_ms = int((time.time() - t0) * 1000)
+            return fast_text
+        self.last_used = "qwen3"
+        self.refined += 1
+        self.last_ms = int((time.time() - t0) * 1000)
+        return text
+
+
+def build_hotwords(wake_words=(), app_names=(), extra=(), limit: int = 24) -> str:
+    """Comma separated hotword string for Qwen3 (short, deduplicated, bounded)."""
+    terms: list[str] = []
+    for item in list(wake_words) + list(app_names) + list(extra):
+        term = str(item).strip().strip("，。,.!！?？、；;:：\"'“”《》<> ")
+        if not term or term in terms or len(term) > 12:
+            continue
+        terms.append(term)
+        if len(terms) >= limit:
+            break
+    return ",".join(terms)
+
+
+_JUDGE_STRIP = " \t\r\n，,。.！!？?、：:；;…~～\"'“”‘’()（）《》【】[]"
+
+
+def build_accept_judge(wake=None, is_manual=None, best_app=None, local_parse=None):
+    """Build the SenseVoice trust check used by HybridASR.
+
+    Rules (conservative: anything uncertain goes to Qwen3):
+      * too short / no meaningful characters -> not trusted;
+      * no wake word and not in manual dictation mode -> not trusted;
+      * wake word only -> trusted;
+      * the remainder must be understood locally; for "open app" commands the
+        app name must resolve in the local app index (or system aliases).
+    """
+
+    def judge(text: str) -> bool:
+        s = (text or "").strip()
+        if len(re.sub(r"[^\w\u4e00-\u9fff]", "", s)) < 2:
+            return False
+        manual = False
+        if is_manual is not None:
+            try:
+                manual = bool(is_manual())
+            except Exception:
+                manual = False
+        match = None
+        if wake is not None:
+            try:
+                match = wake.match(s)
+            except Exception:
+                match = None
+        if match is None and not manual:
+            return False
+        remainder = (match.remainder if match is not None else s).strip(_JUDGE_STRIP)
+        if not remainder:
+            return True
+        if local_parse is None:
+            return False
+        try:
+            parsed = local_parse(remainder)
+        except Exception:
+            return False
+        kind = getattr(parsed, "kind", "none")
+        if kind in ("none", "", None):
+            return False
+        actions = getattr(parsed, "actions", None) or []
+        for act in actions:
+            if getattr(act, "name", "") == "open_app":
+                app = str((getattr(act, "args", None) or {}).get("name", "") or "").strip()
+                ok = False
+                if app and best_app is not None:
+                    try:
+                        ok = bool(best_app(app))
+                    except Exception:
+                        ok = False
+                if not ok:
+                    return False
+        return True
+
+    return judge
+
+
+def app_names_for_hotwords(entries, limit: int = 16) -> list[str]:
+    """Pick short Chinese app display names from AppIndex entries (weight order)."""
+    best: dict[str, tuple[int, float]] = {}
+    for e in entries or []:
+        name = str(getattr(e, "name", "") or "").strip()
+        if not name or len(name) > 10 or not re.search(r"[\u4e00-\u9fff]", name):
+            continue
+        if re.search(r"[A-Za-z]{4,}|[0-9]{4,}", name):
+            continue
+        try:
+            weight = float(getattr(e, "weight", 0.9) or 0.9)
+        except Exception:
+            weight = 0.9
+        # Builtin names are hand-picked game/app names that ASR most often
+        # mishears (绝区零, 终末地...); common/desktop shortcuts are real apps,
+        # while start_user folders are mostly tools. Keep the prompt short.
+        source = str(getattr(e, "source", "") or "")
+        prio = {"builtin": 0, "start_common": 1, "desktop_common": 1,
+                "steam": 2, "desktop_user": 2}.get(source, 3)
+        rank = (prio, -weight)
+        if name not in best or rank < best[name]:
+            best[name] = rank
+    ordered = sorted(best.items(), key=lambda kv: (kv[1][0], kv[1][1], len(kv[0]), kv[0]))
+    return [n for n, _ in ordered[: max(0, int(limit))]]
+
+
 class SpeechListener:
     """Always-on energy+WebRTC VAD endpointing; transcribes one utterance after each enable()."""
 
-    def __init__(self, cfg: dict, asr: SenseVoiceASR, on_utterance, on_error=None, input_device=None):
+    def __init__(self, cfg: dict, asr, on_utterance, on_error=None, input_device=None):
         self.cfg = cfg
         vcfg = cfg.get("vad", {})
         self.sr = 16000
         self.min_threshold = float(vcfg.get("min_threshold", 0.006))
         self.vad_mode = max(0, min(3, int(vcfg.get("vad_mode", 2))))
         self.preferred_capture_sr = int(vcfg.get("capture_sr", 44100) or 44100)
-        self.end_silence_ms = int(vcfg.get("end_silence_ms", 620))
-        self.max_utterance_sec = float(vcfg.get("max_utterance_sec", 11))
+        # 620 ms cut people off mid-sentence (fragments like "打开…" / "游戏加加"); 1000 ms
+        # waits through a natural short breath while still feeling responsive.
+        self.end_silence_ms = int(vcfg.get("end_silence_ms", 1000))
+        self.max_utterance_sec = float(vcfg.get("max_utterance_sec", 15))
         self.min_speech_ms = int(vcfg.get("min_speech_ms", 260))
         self.asr = asr
         self.on_utterance = on_utterance
