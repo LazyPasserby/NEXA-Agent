@@ -158,6 +158,9 @@ class AssistantEngine:
         text = clean_text(text)
         if not text:
             return EngineReply(kind="no_wake", mode=self.mode)
+        if source == "voice" and self._is_asr_hotword_echo(text):
+            log.warning("Ignoring ASR hotword name-list transcript before wake match")
+            return EngineReply(kind="no_wake", mode=self.mode)
         if self.mode == "awaiting_command":
             return self._tag(self._process_command(text, in_reply=self.awaiting_reply))
         if self.mode == "confirm":
@@ -175,6 +178,33 @@ class AssistantEngine:
         reply = self._process_command(match.remainder)
         reply.wake = match.wake
         return self._tag(reply)
+
+    def _is_asr_hotword_echo(self, text: str) -> bool:
+        """Reject ASR prompt echoes that mention wake words several times.
+
+        The hotword string is the exact prompt given to Qwen3; a spoken command
+        mentions at most one or two names, while an echoed prompt is largely
+        made of them.  Keep this guard in the engine too so tests and callers
+        that go through handle_utterance get the same protection.
+        """
+        hot = getattr(getattr(self.llm, "asr_hotwords", ""), "__str__", None)
+        if not hot:
+            wake_cfg = self.cfg.get("wake_words") if isinstance(self.cfg, dict) else {}
+            terms: list[str] = []
+            if isinstance(wake_cfg, dict):
+                for words in wake_cfg.values():
+                    if isinstance(words, (list, tuple)):
+                        terms.extend(str(w) for w in words)
+            elif isinstance(wake_cfg, (list, tuple)):
+                terms.extend(str(w) for w in wake_cfg)
+            hot = ",".join(terms)
+        if not hot:
+            return False
+        try:
+            from speech import is_hotword_echo, looks_like_name_list
+            return is_hotword_echo(text, hot) or looks_like_name_list(text, hot)
+        except Exception:
+            return False
 
     def submit_text(self, text: str) -> EngineReply:
         text = clean_text(text)

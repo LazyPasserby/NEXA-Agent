@@ -218,7 +218,7 @@ class Qwen3ASR:
         stream.accept_waveform(sample_rate, audio)
         self.recognizer.decode_stream(stream)
         text = (stream.result.text or "").strip()
-        if text and is_hotword_echo(text, self.hotwords):
+        if text and (is_hotword_echo(text, self.hotwords) or looks_like_name_list(text, self.hotwords)):
             # On noisy/music-heavy background audio Qwen3 sometimes echoes its
             # hotword prompt (which contains wake words) instead of transcribing.
             # That looks like a real wake phrase and would trigger cloud replies.
@@ -235,19 +235,26 @@ class HybridASR:
     microphone command never gets lost because of the refinement step.
     """
 
-    def __init__(self, fast, accurate=None, accept=None):
+    def __init__(self, fast, accurate=None, accept=None, hotwords=None):
         self.fast = fast
         self.accurate = accurate
         self.accept = accept
+        self.hotwords = hotwords if hotwords is not None else getattr(accurate, "hotwords", "")
         self.last_used = "fast"
         self.last_ms = 0
         self.refined = 0
 
     def transcribe(self, audio: np.ndarray, sample_rate: int = 16000) -> str:
         t0 = time.time()
-        fast_text = self.fast.transcribe(audio, sample_rate)
+        fast_text = (self.fast.transcribe(audio, sample_rate) or "").strip()
         self.last_used = "fast"
         ok = False
+        if self.hotwords and looks_like_name_list(fast_text, self.hotwords):
+            log.warning("SenseVoice echoed hotword prompt; discarding transcript")
+            fast_text = ""
+        if self.hotwords and is_hotword_echo(fast_text, self.hotwords):
+            log.warning("SenseVoice echoed hotword prompt; discarding transcript")
+            fast_text = ""
         if self.accurate is not None and self.accept is not None:
             try:
                 ok = bool(self.accept(fast_text))
@@ -264,6 +271,14 @@ class HybridASR:
             self.last_ms = int((time.time() - t0) * 1000)
             return fast_text
         if not text:
+            self.last_ms = int((time.time() - t0) * 1000)
+            return fast_text
+        if self.hotwords and looks_like_name_list(text, self.hotwords):
+            log.warning("Qwen3 echoed hotword prompt; discarding transcript")
+            self.last_ms = int((time.time() - t0) * 1000)
+            return fast_text
+        if self.hotwords and is_hotword_echo(text, self.hotwords):
+            log.warning("Qwen3 echoed hotword prompt; discarding transcript")
             self.last_ms = int((time.time() - t0) * 1000)
             return fast_text
         self.last_used = "qwen3"
@@ -316,10 +331,60 @@ def is_hotword_echo(text: str, hotwords, min_hits: int = 4) -> bool:
     # by contrast, mention one or two names in whatever order the user chose.
     positions = [s.find(t) for t in keys]
     in_prompt_order = all(positions[i] < positions[i + 1] for i in range(len(positions) - 1))
-    if in_prompt_order:
-        return True
     covered = sum(len(t) for t in keys)
+    if in_prompt_order and (len(keys) >= min_hits + 1 or covered >= int(len(s) * 0.5)):
+        return True
     return len(keys) >= 6 and covered >= int(len(s) * 0.6)
+
+
+def _hotword_terms(hotwords) -> list[str]:
+    if isinstance(hotwords, (list, tuple)):
+        raw = list(hotwords)
+    else:
+        raw = re.split(r"[,，]", str(hotwords or ""))
+    terms: list[str] = []
+    for item in raw:
+        t = _echo_norm(item)
+        if t and t not in terms:
+            terms.append(t)
+    return terms
+
+
+def looks_like_name_list(text: str, hotwords, min_distinct: int = 3) -> bool:
+    """True when a transcript is mostly a repeated list of hotword names.
+
+    Qwen3 sometimes returns a truncated copy of its prompt instead of speech,
+    e.g. "猫河同学 豆包 初音未来 初音 miku 洛天依 天依 luotianyi 猫河 猫河同学...".
+    Such lists are not spoken by a person as a command, but they contain wake
+    names and would otherwise pass the ordinary wake matcher.
+    """
+    s = _echo_norm(text)
+    if not s:
+        return False
+    terms = _hotword_terms(hotwords)
+    if not terms:
+        return False
+    # Count every occurrence (a prompt echo repeats names), not just distinct
+    # names; pick the longest term at each position so 猫河同学 counts once,
+    # not once as 猫河同学 and again as 猫河.
+    terms_by_len = sorted(terms, key=len, reverse=True)
+    i = 0
+    hits = 0
+    covered = 0
+    while i < len(s):
+        matched = next((t for t in terms_by_len if s.startswith(t, i)), None)
+        if matched:
+            hits += 1
+            covered += len(matched)
+            i += len(matched)
+        else:
+            i += 1
+    distinct = len({t for t in terms if t in s})
+    if distinct >= min_distinct and hits >= 4 and covered >= int(len(s) * 0.5):
+        return True
+    # Even a partially truncated list usually starts with several hotwords in
+    # prompt order; covering most of such a transcript is enough to reject it.
+    return hits >= min_distinct + 1 and covered >= int(len(s) * 0.7)
 
 
 _JUDGE_STRIP = " \t\r\n，,。.！!？?、：:；;…~～\"'“”‘’()（）《》【】[]"

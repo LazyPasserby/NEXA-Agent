@@ -454,6 +454,26 @@ class EchoGuardTests(unittest.TestCase):
         hybrid = speech.HybridASR(fast, accurate, accept=lambda t: False)
         self.assertEqual(hybrid.transcribe(np.zeros(4, dtype=np.float32)), "背景视频里的声音")
 
+    def test_repeated_name_list_from_last_night_is_detected(self):
+        """2027-01-02 00:29 miscall: no trailing 微信/游戏加加, names repeated."""
+        text = ("猫河同学，豆包，初音未来，初音 miku，洛天依，天依 luotianyi，"
+                "猫河，猫河同学，豆包，初音未来，初音 miku，洛天依，天依 luotianyi。")
+        self.assertTrue(speech.looks_like_name_list(text, FULL_HOTWORDS))
+
+    def test_name_list_detector_keeps_real_commands(self):
+        self.assertFalse(speech.looks_like_name_list("猫河，打开绝区零。", FULL_HOTWORDS))
+        self.assertFalse(speech.looks_like_name_list("初音未来，今天天气怎么样？", FULL_HOTWORDS))
+        self.assertFalse(speech.looks_like_name_list("猫河，打开微信，再打开剪映，然后打开豆包，最后打开绝区零。", FULL_HOTWORDS))
+        self.assertFalse(speech.looks_like_name_list("", FULL_HOTWORDS))
+
+    def test_sensevoice_echo_is_filtered_when_hybrid_has_hotwords(self):
+        fast = SimpleNamespace(transcribe=lambda audio, sr=16000: (
+            "猫河同学，豆包，初音未来，初音 miku，洛天依，天依 luotianyi，"
+            "猫河，猫河同学，豆包，初音未来，初音 miku，洛天依，天依 luotianyi。"))
+        accurate = SimpleNamespace(transcribe=lambda audio, sr=16000: "猫河，打开绝区零。")
+        hybrid = speech.HybridASR(fast, accurate, accept=lambda t: False, hotwords=FULL_HOTWORDS)
+        self.assertEqual(hybrid.transcribe(np.zeros(4, dtype=np.float32)), "猫河，打开绝区零。")
+
 
 if __name__ == "__main__":
     unittest.main()

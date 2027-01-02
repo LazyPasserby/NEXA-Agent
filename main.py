@@ -22,7 +22,7 @@ from dsh_agent import DshAgent
 from engine import AssistantEngine, EngineReply
 from llm import LLMClient
 from personas import WAKE_DISPLAY, line as persona_line, normalize_persona
-from speech import SenseVoiceASR, Speaker, SpeechListener
+from speech import SenseVoiceASR, Speaker, SpeechListener, is_hotword_echo, looks_like_name_list
 from token_usage import TokenLedger
 from tools import ToolRegistry
 from ui import AssistantUI
@@ -103,7 +103,7 @@ def _build_asr(cfg: dict, controller: "Controller", speaker: Speaker):
         wake=controller.engine.wake, is_manual=_is_manual,
         best_app=_best_app, local_parse=local_parse,
     )
-    return HybridASR(sense, qwen, accept=judge)
+    return HybridASR(sense, qwen, accept=judge, hotwords=hot)
 
 
 class Controller:
@@ -809,6 +809,17 @@ class Controller:
             return
         self.working = True
         try:
+            # Wake-stage echo gate: a repeated list of hotword names is an ASR
+            # artifact, never a spoken command.  It must die before wake.match()
+            # can select a voice or forward text to the cloud brain.
+            try:
+                hm = self.listener.asr.hotwords if self.listener is not None else ""
+                if hm and (looks_like_name_list(text, hm) or is_hotword_echo(text, hm)):
+                    log.warning("Discarding hotword name-list transcript before wake match (%d chars)", len(text))
+                    self._go_idle()
+                    return
+            except Exception:
+                log.warning("Wake-stage echo check failed", exc_info=True)
             reply = self.engine.handle_utterance(text)
         finally:
             self.working = False
